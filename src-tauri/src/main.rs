@@ -107,6 +107,9 @@ impl Shell for TauriShell {
             self.app.exit(0);
         }
     }
+    fn game_running(&self) -> bool {
+        wwm_player::keys::game_running()
+    }
 }
 
 /// The visualizer's notes for the playing song, as raw bytes (an ArrayBuffer

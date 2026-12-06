@@ -1,6 +1,6 @@
 // WWM MIDI Player web UI: renders backend state and forwards user actions.
 //
-// All player logic lives in Python (web/api.py -> utils/*). This module only
+// All player logic lives in Rust (src-tauri/src/api.rs). This module only
 // renders `state` (Api.get_state()), applies push events from the backend, and
 // animates playback locally from a clock snapshot (see clock.js), so no
 // per-frame IPC is needed.
@@ -10,16 +10,23 @@ import { Clock, formatTime } from "./clock.js";
 import { noteColor } from "./color.js";
 import { activeSkin, applySkin, setTitle } from "./skin.js";
 import { Slider } from "./slider.js";
-import { Visualizer } from "./visualizer.js";
+import { foldNote, Visualizer } from "./visualizer.js";
 
 const CLOCK_RESYNC_MS = 1000;
+const GAME_CHECK_MS = 2000;  // how often WWM mode looks for the game window
 const TELEMETRY_INTERVAL_MS = 100;
 const TOAST_MS = 5000;
 const SEEK_STEP_SECONDS = 5;
 const VOLUME_STEP = 8;
 const DRAG_THRESHOLD_PX = 5;  // pointer travel before a press on a song becomes a drag
+const FIT_GAIN = 0.05;  // Auto-fit is worth pointing out when it adds this much
+const UPCOMING_CHORDS = 6;  // chords in the WWM "next keys" strip
+const NOW_SECONDS = 0.15;  // a chord shows as "now" this long after it starts
 const NATURAL_DEGREES = ["1", "2", "3", "4", "5", "6", "7"];
 const OCTAVES = [["high", "High"], ["med", "Medium"], ["low", "Low"]];
+// keys.rs: the MIDI note each binding plays.
+const OCTAVE_BASES = { low: 48, med: 60, high: 72 };
+const DEGREE_OFFSETS = { 1: 0, "#1": 1, 2: 2, b3: 3, 3: 4, 4: 5, "#4": 6, 5: 7, "#5": 8, 6: 9, b7: 10, 7: 11 };
 // Keys that are shortcuts only together with Ctrl; every other shortcut is Ctrl-free.
 const CTRL_SHORTCUTS = new Set(["o", "s"]);
 
@@ -38,7 +45,13 @@ let toastTimer = 0;
 let renderedSongsKey = null;  // the search + song paths the list's rows were built for
 let suppressClick = false;  // set for the click that ends a song drag
 let keyBindings = null;
+let noteKeys = new Map();  // MIDI note (48-83) -> its game key, e.g. "Shift+Q"
 let capturing = null;  // {octave, degree} while the key editor waits for a key
+let keysFromSettings = false;  // the key editor returns to Settings when closed
+let naming = null;  // "new" | "rename" while the playlist name box is open
+let showRemaining = false;  // the time shows time left instead of elapsed
+let gameRunning = null;  // WWM mode: is the game's window there (null: not checked)
+let lastUpcoming = "";  // the chords the "next keys" strip shows
 const clock = new Clock();
 
 // ---- Helpers --------------------------------------------------------------
@@ -50,9 +63,11 @@ const position = () => clock.position(state.duration);
 
 /** Apply a full state (from a call) or a partial one (events leave out unchanged parts). */
 function applyState(next) {
+  const wasAudio = state?.is_audio;
   state = { ...state, ...next };
   if (selected < 0 || selected >= state.files.length || state.now_playing >= 0) selected = state.current;
   render();
+  if (wasAudio && !state.is_audio) checkGame();  // just switched to WWM: say at once
 }
 
 function refreshSkin() {
@@ -65,10 +80,13 @@ function refreshSkin() {
 // ---- Rendering ------------------------------------------------------------
 
 function render() {
+  // Fit badges are only colored in WWM mode, where they matter (css).
+  document.documentElement.dataset.mode = state.is_audio ? "audio" : "wwm";
   renderPlaylists();
   renderUpdate();
   renderSongs();
   renderNowPlaying();
+  renderGameStatus();
   renderTracks();
   renderSongTools();
   visualizer.setRange(state.is_audio ? null : state.wwm_range);
@@ -77,6 +95,96 @@ function render() {
 
 function rangeClass(fraction) {
   return fraction >= 0.95 ? "good" : fraction >= 0.8 ? "fair" : "poor";
+}
+
+const percent = (fraction) => `${Math.round(fraction * 100)}%`;
+
+/** [transpose tag,] WWM-fit badge - flagged when Auto-fit would do noticeably better. */
+function fitBadge(file) {
+  const parts = [];
+  if (file.transpose) {
+    const shift = document.createElement("span");
+    shift.className = "fit-shift";
+    shift.textContent = file.transpose > 0 ? `+${file.transpose}` : `−${-file.transpose}`;
+    shift.title = `Transposed ${file.transpose > 0 ? "up" : "down"} ${Math.abs(file.transpose)} semitone(s)`;
+    parts.push(shift);
+  }
+  const badge = document.createElement("span");
+  badge.className = `range-badge ${rangeClass(file.in_range)}`;
+  badge.textContent = percent(file.in_range);
+  badge.title = `${percent(file.in_range)} of the notes are inside WWM's playable range`;
+  if ((file.best_range ?? 0) - file.in_range >= FIT_GAIN) {
+    badge.classList.add("can-fit");
+    badge.textContent += " ↑";
+    badge.title += `\nAuto-fit (Tracks tab) would reach ${percent(file.best_range)}`;
+  }
+  parts.push(badge);
+  return parts;
+}
+
+// ---- WWM: game window, next keys -------------------------------------------
+
+async function checkGame() {
+  if (!state || state.is_audio) return;
+  gameRunning = await api.game_running();
+  renderGameStatus();
+}
+
+function renderGameStatus() {
+  const status = $("game-status");
+  status.classList.toggle("hidden", state.is_audio || gameRunning === null);
+  status.classList.toggle("found", gameRunning === true);
+  status.textContent = gameRunning ? "Game found" : "Game not running";
+  status.title = gameRunning
+    ? "Where Winds Meet is open: WWM mode plays in it."
+    : "Start Where Winds Meet before playing in WWM mode.";
+}
+
+function setBindings(bindings) {
+  keyBindings = bindings;
+  noteKeys = new Map();
+  for (const [octave, base] of Object.entries(OCTAVE_BASES)) {
+    for (const [degree, offset] of Object.entries(DEGREE_OFFSETS)) {
+      const key = bindings[octave]?.[degree];
+      if (key) noteKeys.set(base + offset, key);
+    }
+  }
+  lastUpcoming = "";  // redraw the strip with the new keys
+}
+
+/** A game key as a keycap: "Shift+Q" -> ⇧Q, "Ctrl+E" -> ^E. */
+function keycap(binding = "?") {
+  const cap = document.createElement("kbd");
+  const key = binding.split("+").pop();
+  const modifier = binding.startsWith("Shift+") ? "⇧" : binding.startsWith("Ctrl+") ? "^" : "";
+  if (modifier) {
+    const small = document.createElement("small");
+    small.textContent = modifier;
+    cap.append(small);
+  }
+  cap.append(key);
+  return cap;
+}
+
+/** WWM mode: the next chords as the game keys that play them (folded like keys.rs). */
+function renderUpcoming(seconds) {
+  const strip = $("upcoming");
+  const show = !state.is_audio && state.now_playing >= 0;
+  strip.classList.toggle("hidden", !show);
+  if (!show) return;
+  const chords = visualizer.upcoming(seconds - NOW_SECONDS, UPCOMING_CHORDS);
+  const signature = `${chords.map((c) => c.start).join()}|${chords[0]?.start <= seconds}`;
+  if (signature === lastUpcoming) return;
+  lastUpcoming = signature;
+  const [low, high] = state.wwm_range;
+  strip.replaceChildren(...chords.map((chord) => {
+    const group = document.createElement("div");
+    group.className = "chord";
+    group.classList.toggle("now", chord.start <= seconds);
+    const notes = [...new Set(chord.notes.map((n) => foldNote(n, low, high)))].sort((a, b) => a - b);
+    group.append(...notes.map((note) => keycap(noteKeys.get(note))));
+    return group;
+  }));
 }
 
 function renderUpdate() {
@@ -113,10 +221,7 @@ function renderPlaylists() {
 }
 
 async function switchPlaylist(name) {
-  applyState(await api.switch_playlist(name));
-  selected = state.current;
-  visualizer.clear();
-  renderSongs();
+  openedPlaylist(await api.switch_playlist(name));
 }
 
 /**
@@ -136,14 +241,25 @@ function renderSongs() {
       const item = document.createElement("li");
       item.className = "song";
       item.dataset.index = index;
-      item.innerHTML = `<span class="glyph">&#9654;</span><span class="title"></span>
+      item.innerHTML = `<span class="glyph"><span class="play-glyph">&#9654;</span>
+        <svg class="grip" viewBox="0 0 24 24"><circle cx="9" cy="6" r="1.6"/><circle cx="15" cy="6" r="1.6"/>
+        <circle cx="9" cy="12" r="1.6"/><circle cx="15" cy="12" r="1.6"/><circle cx="9" cy="18" r="1.6"/>
+        <circle cx="15" cy="18" r="1.6"/></svg></span><span class="title"></span>
         <span class="details"></span><span class="artist"></span>`;
-      item.title = file.path;
       return [item];
     }));
   }
   for (const item of list.children) patchSong(item, state.files[Number(item.dataset.index)]);
   $("empty-songs").classList.toggle("hidden", state.files.length > 0);
+  renderSummary(list.children.length);
+}
+
+/** "12 songs · 48:10" under the playlist picker ("3 of 12 songs" while searching). */
+function renderSummary(shown) {
+  const total = state.files.length;
+  const seconds = state.files.reduce((sum, file) => sum + (file.duration ?? 0), 0);
+  const count = shown < total ? `${shown} of ${total} songs` : `${total} song${total === 1 ? "" : "s"}`;
+  $("playlist-summary").textContent = total ? `${count} · ${formatTime(seconds)}` : "";
 }
 
 function patchSong(item, file) {
@@ -151,9 +267,13 @@ function patchSong(item, file) {
   item.classList.toggle("selected", index === selected);
   item.classList.toggle("playing", index === state.now_playing);
   const signature = [file.title, file.artist, file.duration, file.tracks, file.in_range,
-    file.transpose].join("\n");
+    file.best_range, file.transpose, file.unreadable].join("\n");
   if (item.dataset.signature === signature) return;
   item.dataset.signature = signature;
+  item.classList.toggle("broken", Boolean(file.unreadable));
+  item.title = file.unreadable
+    ? `Couldn't read this file - it may have been moved, renamed or damaged.\n${file.path}`
+    : `${file.path}\nDrag to reorder`;
   item.querySelector(".title").textContent = file.title;
   item.querySelector(".artist").textContent = file.artist;
   item.querySelector(".details").replaceChildren(...songDetails(file));
@@ -171,30 +291,36 @@ function selectSong(index) {
   }
 }
 
-/** Duration · track count · WWM-range badge, once the backend has analyzed the file. */
+/** Duration · track count · WWM-fit badge, once the backend has analyzed the file. */
 function songDetails(file) {
+  if (file.unreadable) {
+    const badge = document.createElement("span");
+    badge.className = "range-badge broken-badge";
+    badge.textContent = "can't read";
+    return [badge];
+  }
   if (file.duration === null) return [];
   const text = document.createElement("span");
   text.textContent = `${formatTime(file.duration)} · ${file.tracks} tr`;
-  const badge = document.createElement("span");
-  badge.className = `range-badge ${rangeClass(file.in_range)}`;
-  badge.textContent = `${Math.round(file.in_range * 100)}%`;
-  badge.title = `${Math.round(file.in_range * 100)}% of notes are inside WWM's playable range`
-    + (file.transpose ? ` (transposed ${file.transpose > 0 ? "+" : ""}${file.transpose})` : "");
-  return [text, badge];
+  return [text, ...fitBadge(file)];
 }
 
 function renderNowPlaying() {
   const file = focusFile();
   setTitle($("np-title"), file ? file.title : "No files loaded");
   $("np-artist").textContent = file ? file.artist : "";
+  $("np-fit").replaceChildren(...(file?.duration != null ? fitBadge(file) : []));
   const playing = state.playing && !state.paused;
   $("play").classList.toggle("playing", playing);
   const status = $("chip-status");
   status.textContent = playing ? "● PLAYING" : state.paused ? "● PAUSED" : "● STANDBY";
   status.classList.toggle("live", playing);
   $("chip-mode").textContent = state.is_audio ? "AUDIO" : "WWM";
-  $("mode").checked = state.is_audio;
+  for (const button of $("mode-select").children) {
+    const on = button.dataset.audio === String(state.is_audio);
+    button.classList.toggle("active", on);
+    button.setAttribute("aria-checked", on);
+  }
   $("shuffle").classList.toggle("active", state.shuffle);
   $("repeat").classList.toggle("active", state.repeat);
   $("mini-player").classList.toggle("active", state.mini_open);
@@ -312,6 +438,7 @@ function onEvent(name, payload) {
       state.files = state.files.map((file) => byPath.get(file.path) ?? file);
       renderSongs();
       renderSongTools();
+      renderNowPlaying();
       break;
     }
     case "duration":
@@ -342,6 +469,7 @@ function onEvent(name, payload) {
       visualizer.clear();
       render();
       showToast(payload.message);
+      checkGame();  // e.g. "the game is not running"
       break;
     case "status":
       showToast(payload.message, "info");
@@ -372,8 +500,12 @@ function frame(now) {
   const second = Math.floor(seconds);
   if (second !== lastSecond) {
     lastSecond = second;
-    $("time").textContent = `${formatTime(seconds)} / ${formatTime(state.duration)}`;
+    const shown = showRemaining
+      ? `-${formatTime(Math.max(0, state.duration - seconds))}`
+      : formatTime(seconds);
+    $("time").textContent = `${shown} / ${formatTime(state.duration)}`;
   }
+  renderUpcoming(seconds);
   if (now - lastTelemetry > TELEMETRY_INTERVAL_MS) {
     lastTelemetry = now;
     renderTelemetry(stats, seconds);
@@ -399,14 +531,82 @@ async function playlistAction(action, index) {
   else if (action === "remove") await removeSong(index);
 }
 
+function showMenu(menu, x, y) {
+  menu.classList.remove("hidden");
+  menu.style.left = `${Math.min(x, window.innerWidth - menu.offsetWidth - 4)}px`;
+  menu.style.top = `${Math.min(y, window.innerHeight - menu.offsetHeight - 4)}px`;
+}
+
 function openContextMenu(event, index) {
   event.preventDefault();
   menuIndex = index;
   selectSong(index);
-  const menu = $("context-menu");
-  menu.classList.remove("hidden");
-  menu.style.left = `${Math.min(event.clientX, window.innerWidth - menu.offsetWidth - 4)}px`;
-  menu.style.top = `${Math.min(event.clientY, window.innerHeight - menu.offsetHeight - 4)}px`;
+  showMenu($("context-menu"), event.clientX, event.clientY);
+}
+
+/** A playlist that replaced the open one (new, imported, after a delete): nothing plays. */
+function openedPlaylist(next) {
+  applyState(next);
+  selected = state.current;
+  visualizer.clear();
+  renderSongs();
+}
+
+async function playlistMenuAction(item) {
+  if (item.dataset.sort) {
+    applyState(await api.sort_playlist(item.dataset.sort));
+    return;
+  }
+  switch (item.dataset.action) {
+    case "new":
+    case "rename":
+      startNaming(item.dataset.action);
+      break;
+    case "import": {
+      const before = state.playlist;
+      const next = await api.import_playlist();
+      if (next.playlist !== before) openedPlaylist(next);
+      break;
+    }
+    case "export":
+      await SHORTCUTS.s();
+      break;
+    case "clear":
+      if (state.files.length && confirm(`Remove all ${state.files.length} songs from "${state.playlist}"?`
+          + "\n\nThe MIDI files themselves stay where they are.")) {
+        openedPlaylist(await api.clear_playlist());
+      }
+      break;
+    case "delete":
+      if (confirm(`Delete the playlist "${state.playlist}"?\n\nIts songs' MIDI files stay where they are.`)) {
+        openedPlaylist(await api.delete_playlist());
+      }
+      break;
+  }
+}
+
+/** Swap the playlist picker for a name box (new playlist / rename). */
+function startNaming(mode) {
+  naming = mode;
+  const input = $("playlist-name");
+  input.value = mode === "rename" ? state.playlist : "";
+  input.placeholder = "Playlist name";
+  $("playlist-select").classList.add("hidden");
+  input.classList.remove("hidden");
+  input.focus();
+  input.select();
+}
+
+async function finishNaming(save) {
+  if (!naming) return;
+  const mode = naming;
+  naming = null;
+  const name = $("playlist-name").value.trim();
+  $("playlist-name").classList.add("hidden");
+  $("playlist-select").classList.remove("hidden");
+  if (!save || !name || (mode === "rename" && name === state.playlist)) return;
+  if (mode === "new") openedPlaylist(await api.new_playlist(name));
+  else applyState(await api.rename_playlist(name));
 }
 
 function bindSongList() {
@@ -475,8 +675,9 @@ function bindSongList() {
 // ---- Keybinding editor ----------------------------------------------------
 
 async function openKeyEditor() {
+  keysFromSettings = !$("settings").classList.contains("hidden");
   $("settings").classList.add("hidden");
-  keyBindings = (await api.get_keybindings()).bindings;
+  setBindings((await api.get_keybindings()).bindings);
   $("keys-error").textContent = "";
   capturing = null;
   renderKeyEditor();
@@ -486,6 +687,7 @@ async function openKeyEditor() {
 function closeKeyEditor() {
   capturing = null;
   $("keys-modal").classList.add("hidden");
+  if (keysFromSettings) $("settings").classList.remove("hidden");
 }
 
 function renderKeyEditor() {
@@ -522,7 +724,7 @@ async function captureKey(event) {
   if (event.key.length !== 1) return;  // ignore Shift/Ctrl/arrows etc.
   const result = await api.set_keybinding(capturing.octave, capturing.degree, event.key);
   $("keys-error").textContent = result.error;
-  keyBindings = result.bindings;
+  setBindings(result.bindings);
   if (result.ok) capturing = null;
   renderKeyEditor();
 }
@@ -569,13 +771,15 @@ function onKeyDown(event) {
     return;
   }
   if (event.key === "Escape") {
-    for (const id of ["settings", "context-menu"]) $(id).classList.add("hidden");
+    for (const id of ["context-menu", "playlist-menu"]) $(id).classList.add("hidden");
     if (!$("keys-modal").classList.contains("hidden")) closeKeyEditor();
+    else $("settings").classList.add("hidden");
     if (document.activeElement === $("search")) $("search").blur();
     return;
   }
   const typing = event.target.matches("input[type=search], input[type=text], select");
-  if (typing || !$("keys-modal").classList.contains("hidden")) return;
+  const modal = !$("keys-modal").classList.contains("hidden") || !$("settings").classList.contains("hidden");
+  if (typing || modal) return;
   const key = event.key.length === 1 ? event.key.toLowerCase() : event.key;
   const ctrl = event.ctrlKey || event.metaKey;
   if (!SHORTCUTS[key] || ctrl !== CTRL_SHORTCUTS.has(key)) return;
@@ -597,17 +801,31 @@ function bindUi() {
   bindSongList();
   $("add-files").addEventListener("click", addFiles);
   $("playlist-select").addEventListener("change", (event) => switchPlaylist(event.target.value));
-  $("load-playlist").addEventListener("click", async () => {
-    const before = state.playlist;
-    applyState(await api.import_playlist());
-    if (state.playlist !== before) visualizer.clear();
+  $("playlist-menu-button").addEventListener("click", (event) => {
+    event.stopPropagation();
+    const menu = $("playlist-menu");
+    if (!menu.classList.contains("hidden")) {
+      menu.classList.add("hidden");
+      return;
+    }
+    const button = event.currentTarget.getBoundingClientRect();
+    menu.classList.remove("hidden");  // laid out, so it has a width to right-align by
+    showMenu(menu, button.right - menu.offsetWidth, button.bottom + 4);
   });
-  $("save-playlist").addEventListener("click", SHORTCUTS.s);
-  $("clear-playlist").addEventListener("click", async () => {
-    applyState(await api.clear_playlist());
-    selected = -1;
-    visualizer.clear();
+  $("playlist-menu").addEventListener("click", (event) => {
+    const item = event.target.closest("[data-action], [data-sort]");
+    if (!item) return;  // a caption or separator
+    $("playlist-menu").classList.add("hidden");
+    playlistMenuAction(item);
   });
+  $("playlist-name").addEventListener("keydown", (event) => {
+    if (event.key === "Enter") finishNaming(true);
+    if (event.key === "Escape") {
+      event.stopPropagation();
+      finishNaming(false);
+    }
+  });
+  $("playlist-name").addEventListener("blur", () => finishNaming(true));
   $("context-menu").addEventListener("click", (event) => {
     const action = event.target.closest("[data-action]")?.dataset.action;
     $("context-menu").classList.add("hidden");
@@ -627,7 +845,14 @@ function bindUi() {
     renderNowPlaying();
   });
   $("mini-player").addEventListener("click", () => api.toggle_mini_player());
-  $("mode").addEventListener("change", (event) => api.set_audio_mode(event.target.checked));
+  $("mode-select").addEventListener("click", (event) => {
+    const audio = event.target.closest("[data-audio]")?.dataset.audio;
+    if (audio && audio !== String(state.is_audio)) api.set_audio_mode(audio === "true");
+  });
+  $("time").addEventListener("click", () => {
+    showRemaining = !showRemaining;
+    lastSecond = -1;  // redraw now
+  });
   $("transpose-down").addEventListener("click", async () => {
     applyState(await api.set_transpose((focusFile()?.transpose ?? 0) - 1));
   });
@@ -635,17 +860,15 @@ function bindUi() {
     applyState(await api.set_transpose((focusFile()?.transpose ?? 0) + 1));
   });
   $("transpose-auto").addEventListener("click", async () => applyState(await api.auto_transpose()));
-  $("open-settings").addEventListener("click", (event) => {
-    event.stopPropagation();
-    // Drop down from the button, right-aligned to it.
-    const button = event.currentTarget.getBoundingClientRect();
-    $("settings").style.top = `${button.bottom + 6}px`;
-    $("settings").style.left = `${button.right}px`;
-    $("settings").classList.toggle("hidden");
+  $("open-settings").addEventListener("click", () => $("settings").classList.remove("hidden"));
+  $("close-settings").addEventListener("click", () => $("settings").classList.add("hidden"));
+  $("settings").addEventListener("click", (event) => {
+    if (event.target === $("settings")) $("settings").classList.add("hidden");  // the backdrop
   });
   document.addEventListener("click", (event) => {
-    if (!$("settings").contains(event.target)) $("settings").classList.add("hidden");
-    if (!$("context-menu").contains(event.target)) $("context-menu").classList.add("hidden");
+    for (const id of ["context-menu", "playlist-menu"]) {
+      if (!$(id).contains(event.target)) $(id).classList.add("hidden");
+    }
   });
   $("skin-select").addEventListener("change", (event) => {
     state.skin = event.target.value;
@@ -665,7 +888,7 @@ function bindUi() {
     if (event.target === $("keys-modal")) closeKeyEditor();
   });
   $("reset-keys").addEventListener("click", async () => {
-    keyBindings = (await api.reset_keybindings()).bindings;
+    setBindings((await api.reset_keybindings()).bindings);
     capturing = null;
     $("keys-error").textContent = "";
     renderKeyEditor();
@@ -694,6 +917,7 @@ async function init() {
   api = await connectBackend(onEvent);
   visualizer = new Visualizer($("visualizer"), await api.get_piano_layout());
   state = await api.get_state();
+  setBindings((await api.get_keybindings()).bindings);
   await loadNotes();  // a reloaded page gets the playing song's notes back
   selected = state.current;
   buildTelemetry();
@@ -702,6 +926,8 @@ async function init() {
   render();
   await clock.resync(() => api.get_clock());
   setInterval(() => clock.resync(() => api.get_clock()), CLOCK_RESYNC_MS);
+  checkGame();
+  setInterval(checkGame, GAME_CHECK_MS);
   requestAnimationFrame(frame);
 }
 

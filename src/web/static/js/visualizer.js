@@ -25,11 +25,14 @@ const NEON_GLOW_BLUR = 10;
 const SCANLINE_PERIOD = 3;
 const SCANLINE_ALPHA = 0.18;
 const OUT_OF_RANGE_KEY_SHADE = "rgba(0, 0, 0, 0.55)";
+const CHORD_EPSILON = 0.001;  // notes starting this close together are one chord
+const OCTAVE_LINE_ALPHA = 40 / 255;  // the faint C lines on skins without the HUD grid
+const KEY_LABEL_MIN_WIDTH = 11;  // px a white key needs for its "C4" label
 
 const clampNote = (note) => Math.max(NOTE_MIN, Math.min(NOTE_MAX, note));
 
-/** Mirrors utils.wwm_macro.fold_note: shift by octaves into [low, high]. */
-function foldNote(note, low, high) {
+/** Mirrors keys::fold: shift by octaves into [low, high]. */
+export function foldNote(note, low, high) {
   while (note < low) note += 12;
   while (note > high) note -= 12;
   return note;
@@ -139,6 +142,26 @@ export class Visualizer {
     return visible;
   }
 
+  /**
+   * The next `count` chords starting at or after `from` (unmuted, shifted):
+   * [{start, notes: [note, ...]}] - same-instant notes are one chord, as the engine plays them.
+   */
+  upcoming(from, count) {
+    const chords = [];
+    for (let i = bisectLeft(this.starts, from); i < this.notes.length; i++) {
+      const [start, , note, track] = this.notes[i];
+      if (this.muted.has(track)) continue;
+      const last = chords[chords.length - 1];
+      if (last && start - last.start < CHORD_EPSILON) {
+        last.notes.push(note);
+      } else {
+        if (chords.length === count) break;
+        chords.push({ start, notes: [note] });
+      }
+    }
+    return chords;
+  }
+
   /** Draw one frame at `position` seconds; returns live stats for the HUD readouts. */
   render(position) {
     if (!this.palette || !this.width) return { voices: 0, density: 0, tracks: 0 };
@@ -157,7 +180,7 @@ export class Visualizer {
         sounding.set(clampNote(note), noteColor(skin.note_colors, track, isDrum));
       }
     }
-    if (skin.hud) this.drawGrid(position, fallHeight);
+    this.drawGrid(position, fallHeight, skin.hud);
     this.drawNotes(visible, position, fallHeight);
     if (skin.scanlines) {
       this.ctx.fillStyle = this.scanlines;
@@ -171,11 +194,13 @@ export class Visualizer {
     return { voices: sounding.size, density: recent, tracks };
   }
 
-  drawGrid(position, fallHeight) {
+  /** A line at every C (faint unless `hud`), plus time lines on hud skins. */
+  drawGrid(position, fallHeight, hud) {
     const { ctx, width } = this;
     const pixelsPerSecond = fallHeight / LOOKAHEAD_SECONDS;
     ctx.lineWidth = 1;
-    ctx.strokeStyle = rgba(this.palette.BORDER, 90 / 255);
+    // (Non-hud skins' BORDER can equal their background: lines there use the muted text color.)
+    ctx.strokeStyle = hud ? rgba(this.palette.BORDER, 90 / 255) : rgba(this.palette.TEXT_MUTED, OCTAVE_LINE_ALPHA);
     ctx.beginPath();
     for (const key of this.layout) {
       if (key.note % 12 === 0) {
@@ -185,6 +210,7 @@ export class Visualizer {
       }
     }
     ctx.stroke();
+    if (!hud) return;
     const first = Math.ceil(position / GRID_STEP_SECONDS);
     const last = Math.floor((position + LOOKAHEAD_SECONDS) / GRID_STEP_SECONDS);
     for (let step = first; step <= last; step++) {
@@ -308,6 +334,7 @@ export class Visualizer {
           if (key.white === white) this.drawKey(cached, key, top, keyboardHeight, null);
         }
       }
+      this.drawKeyLabels(cached, top + keyboardHeight);
     }
     // Copy just the keyboard band, pixel for pixel.
     const y = Math.floor(top * (canvas.width / this.width));
@@ -330,6 +357,24 @@ export class Visualizer {
     for (const note of blacks) {
       const key = this.byNote.get(note);
       if (key && !key.white) this.drawKey(ctx, key, top, keyboardHeight, sounding.get(note));
+    }
+  }
+
+  /** "C1".."C8" at the foot of each C (on the idle keyboard; a lit key covers its label). */
+  drawKeyLabels(ctx, bottom) {
+    const { width, skin } = this;
+    const keyWidth = this.byNote.get(60).width * width;
+    if (keyWidth < KEY_LABEL_MIN_WIDTH) return;
+    const [r, g, b] = skin.piano.white_bottom.match(/\w\w/g).map((hex) => parseInt(hex, 16));
+    const light = 0.299 * r + 0.587 * g + 0.114 * b > 140;
+    ctx.fillStyle = light ? "rgba(0, 0, 0, 0.45)" : "rgba(255, 255, 255, 0.55)";
+    ctx.font = `${Math.min(10, Math.floor(keyWidth * 0.55))}px ${getComputedStyle(this.canvas).fontFamily}`;
+    ctx.textAlign = "center";
+    ctx.textBaseline = "bottom";
+    for (const key of this.layout) {
+      if (key.note % 12 === 0) {
+        ctx.fillText(`C${key.note / 12 - 1}`, (key.x + key.width / 2) * width, bottom - 4);
+      }
     }
   }
 

@@ -19,22 +19,21 @@
           <button id="add-files" class="icon-button" title="Add MIDI files (Ctrl+O) - or drop files/folders anywhere">
             <svg viewBox="0 0 24 24"><path class="stroke" d="M12 5v14M5 12h14"/></svg>
           </button>
-          <button id="load-playlist" class="icon-button" title="Import a playlist (.m3u) as a new playlist">
-            <svg viewBox="0 0 24 24"><path class="stroke" d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>
-          </button>
-          <button id="save-playlist" class="icon-button" title="Export playlist as .m3u (Ctrl+S)">
-            <svg viewBox="0 0 24 24"><path class="stroke" d="M5 4h11l3 3v12a1 1 0 0 1-1 1H6a1 1 0 0 1-1-1zM8 4v5h7V4M8 20v-6h8v6"/></svg>
-          </button>
-          <button id="clear-playlist" class="icon-button" title="Clear playlist">
-            <svg viewBox="0 0 24 24"><path class="stroke" d="M4 7h16M9 7V4h6v3M6 7l1 13h10l1-13"/></svg>
-          </button>
           <button id="open-settings" class="icon-button" title="Settings">
             <svg viewBox="0 0 24 24"><path class="stroke" d="M4 6h9M17 6h3M4 12h3M11 12h9M4 18h11M19 18h1"/><circle class="stroke" cx="15" cy="6" r="2"/><circle class="stroke" cx="9" cy="12" r="2"/><circle class="stroke" cx="17" cy="18" r="2"/></svg>
           </button>
         </div>
       </header>
       <section id="songs-pane" class="pane">
-        <select id="playlist-select" class="playlist-select" title="Playlist - changes are saved automatically"></select>
+        <div class="playlist-bar">
+          <select id="playlist-select" class="playlist-select" title="Playlist - changes are saved automatically"></select>
+          <input id="playlist-name" class="playlist-name hidden" type="text" maxlength="80" spellcheck="false"
+                 title="Enter to save, Esc to cancel">
+          <button id="playlist-menu-button" class="icon-button" title="Playlist: new, rename, delete, sort, import, export">
+            <svg viewBox="0 0 24 24"><circle cx="5" cy="12" r="1.8"/><circle cx="12" cy="12" r="1.8"/><circle cx="19" cy="12" r="1.8"/></svg>
+          </button>
+        </div>
+        <div id="playlist-summary" class="playlist-summary"></div>
         <label class="search">
           <svg viewBox="0 0 24 24"><circle class="stroke" cx="10.5" cy="10.5" r="6"/><path class="stroke" d="M15 15l5 5"/></svg>
           <input id="search" type="search" placeholder="Search songs...  ( / )" autocomplete="off">
@@ -71,19 +70,28 @@
       <span class="hud-label" aria-hidden="true">VIS//88-KEY</span>
       <canvas id="visualizer"></canvas>
       <div id="telemetry" class="telemetry"></div>
+      <div id="upcoming" class="upcoming hidden" title="The next keys to press in the game (&#8679; = Shift, ^ = Ctrl)"></div>
     </main>
 
     <footer class="now-playing card">
       <span class="hud-label" aria-hidden="true">AUD//TRANSPORT</span>
       <div class="np-info">
         <div id="np-title" class="np-title glitch" data-text="No files loaded">No files loaded</div>
-        <div id="np-artist" class="np-artist"></div>
+        <div class="np-artist-row"><span id="np-artist" class="np-artist"></span><span id="np-fit"></span></div>
         <div class="status-chips">
           <span id="chip-status" class="chip"></span>
           <span id="chip-mode" class="chip chip-mode"></span>
         </div>
       </div>
       <div class="np-center">
+        <div class="transport-row">
+        <div class="mode-area">
+          <div id="mode-select" class="segmented" role="radiogroup" title="Play through your speakers, or in Where Winds Meet (F8)">
+            <button data-audio="true" role="radio">Audio</button>
+            <button data-audio="false" role="radio">WWM</button>
+          </div>
+          <span id="game-status" class="game-status hidden"></span>
+        </div>
         <div class="transport">
           <button id="shuffle" class="transport-button toggle" title="Shuffle">
             <svg viewBox="0 0 24 24"><path class="stroke" d="M4 7h3l10 10h3M4 17h3l3-3M14 10l3-3h3M17 4l3 3-3 3M17 14l3 3-3 3"/></svg>
@@ -101,12 +109,14 @@
             <svg viewBox="0 0 24 24"><path class="stroke" d="M4 12V9a3 3 0 0 1 3-3h11M15 3l3 3-3 3M20 12v3a3 3 0 0 1-3 3H6M9 21l-3-3 3-3"/></svg>
           </button>
         </div>
+        <div></div>
+        </div>
         <div class="progress-row">
           <div id="progress" class="slider progress" title="Seek (&larr; / &rarr;)">
             <div class="slider-fill"></div><div class="slider-thumb"></div>
             <div id="seek-tip" class="seek-tip hidden"></div>
           </div>
-          <span id="time" class="time">0:00 / 0:00</span>
+          <button id="time" class="time" title="Click: elapsed or time left">0:00 / 0:00</button>
         </div>
       </div>
       <div class="np-side">
@@ -117,47 +127,87 @@
           <span class="caption">Volume</span>
           <div id="volume" class="slider volume" title="Volume (&uarr; / &darr;)"><div class="slider-fill"></div><div class="slider-thumb"></div></div>
         </div>
-        <div class="side-row">
-          <span class="caption">WWM</span>
-          <label class="switch mode-switch" title="Audio/WWM mode (F8)"><input id="mode" type="checkbox"><span></span></label>
-          <span class="caption">Audio</span>
-        </div>
       </div>
     </footer>
   </div>
 
-  <div id="settings" class="popover card hidden" role="dialog" aria-label="Settings">
-    <div class="popover-row">
-      <span>Skin</span>
-      <select id="skin-select"></select>
-    </div>
-    <div class="popover-row" id="theme-row">
-      <span>Theme</span>
-      <span class="theme-toggle"><span>Dark</span><label class="switch"><input id="theme" type="checkbox"><span></span></label><span>Light</span></span>
-    </div>
-    <div class="popover-row">
-      <span>WWM keys</span>
-      <button id="open-keys" class="pill-button">Configure&hellip;</button>
-    </div>
-    <div class="popover-row">
-      <span>Send keys by</span>
-      <select id="key-method" title="How notes reach the game in WWM mode. Try Keyboard input if notes - especially sharps and flats - don't play.">
-        <option value="post">Messages to the game</option>
-        <option value="send">Keyboard input (keep the game focused)</option>
-      </select>
-    </div>
-    <div class="popover-row">
-      <span>Updates</span>
-      <span class="update-controls">
-        <span id="update-status" class="caption"></span>
-        <button id="update-button" class="pill-button">Check</button>
-      </span>
-    </div>
-    <div class="shortcuts">
-      <b>Space</b> play/pause &middot; <b>&larr;/&rarr;</b> seek 5s &middot; <b>&uarr;/&darr;</b> volume &middot;
-      <b>Enter</b> play selected &middot; <b>Del</b> remove &middot; <b>/</b> search &middot; <b>M</b> mini player
+  <div id="settings" class="modal hidden" role="dialog" aria-label="Settings">
+    <div class="modal-card card settings-card">
+      <header class="modal-header">
+        <span class="np-title">Settings</span>
+        <button id="close-settings" class="icon-button" title="Close (Esc)">
+          <svg viewBox="0 0 24 24"><path class="stroke" d="M6 6l12 12M18 6L6 18"/></svg>
+        </button>
+      </header>
+      <section class="settings-section">
+        <h3 class="caption">Appearance</h3>
+        <div class="settings-row">
+          <span>Skin</span>
+          <select id="skin-select"></select>
+        </div>
+        <div class="settings-row" id="theme-row">
+          <span>Theme</span>
+          <span class="theme-toggle"><span>Dark</span><label class="switch"><input id="theme" type="checkbox"><span></span></label><span>Light</span></span>
+        </div>
+      </section>
+      <section class="settings-section">
+        <h3 class="caption">Where Winds Meet</h3>
+        <div class="settings-row">
+          <span>Instrument keys</span>
+          <button id="open-keys" class="pill-button">Configure&hellip;</button>
+        </div>
+        <div class="settings-row">
+          <span>Send keys by</span>
+          <select id="key-method">
+            <option value="post">Messages to the game</option>
+            <option value="send">Keyboard input</option>
+          </select>
+        </div>
+        <p class="settings-hint">Messages work with the game in the background. If notes &mdash; especially
+          sharps and flats &mdash; don't play, try Keyboard input and keep the game focused.</p>
+      </section>
+      <section class="settings-section">
+        <h3 class="caption">Updates</h3>
+        <div class="settings-row">
+          <span id="update-status"></span>
+          <button id="update-button" class="pill-button">Check</button>
+        </div>
+      </section>
+      <section class="settings-section">
+        <h3 class="caption">Keyboard shortcuts</h3>
+        <dl class="shortcut-grid">
+          <dt><kbd>Space</kbd> <kbd>F10</kbd></dt><dd>Play / pause</dd>
+          <dt><kbd>F9</kbd> <kbd>F11</kbd></dt><dd>Previous / next song</dd>
+          <dt><kbd>&larr;</kbd> <kbd>&rarr;</kbd></dt><dd>Seek 5 seconds</dd>
+          <dt><kbd>&uarr;</kbd> <kbd>&darr;</kbd></dt><dd>Volume</dd>
+          <dt><kbd>F8</kbd></dt><dd>Switch Audio / WWM</dd>
+          <dt><kbd>Enter</kbd></dt><dd>Play the selected song</dd>
+          <dt><kbd>Del</kbd></dt><dd>Remove the selected song</dd>
+          <dt><kbd>/</kbd></dt><dd>Search</dd>
+          <dt><kbd>M</kbd></dt><dd>Mini player</dd>
+          <dt><kbd>Ctrl</kbd>+<kbd>O</kbd></dt><dd>Add files</dd>
+          <dt><kbd>Ctrl</kbd>+<kbd>S</kbd></dt><dd>Export the playlist</dd>
+        </dl>
+        <p class="settings-hint">F8&ndash;F11 work everywhere, even while the game has focus.</p>
+      </section>
     </div>
   </div>
+
+  <ul id="playlist-menu" class="menu card hidden" role="menu">
+    <li data-action="new" role="menuitem">New playlist&hellip;</li>
+    <li data-action="rename" role="menuitem">Rename&hellip;</li>
+    <li data-action="import" role="menuitem">Import .m3u&hellip;</li>
+    <li data-action="export" role="menuitem">Export .m3u&hellip;</li>
+    <li class="menu-separator" role="separator"></li>
+    <li class="menu-caption">Sort by</li>
+    <li data-sort="title" role="menuitem">Title</li>
+    <li data-sort="artist" role="menuitem">Artist</li>
+    <li data-sort="length" role="menuitem">Length</li>
+    <li data-sort="fit" role="menuitem">WWM fit</li>
+    <li class="menu-separator" role="separator"></li>
+    <li data-action="clear" role="menuitem" class="danger">Remove all songs</li>
+    <li data-action="delete" role="menuitem" class="danger">Delete playlist&hellip;</li>
+  </ul>
 
   <ul id="context-menu" class="menu card hidden" role="menu">
     <li data-action="play" role="menuitem">Play</li>

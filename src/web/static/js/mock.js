@@ -1,4 +1,4 @@
-// Mock backend for developing the UI in a plain browser (see src/web_preview.py).
+// Mock backend for developing the UI in a plain browser (see scripts/preview.mjs).
 //
 // Loads a snapshot of the real backend's state (real skins, piano layout, and
 // demo notes) from /mock-state.json and fakes just enough behavior to click
@@ -11,6 +11,9 @@
 //   ?keys                         open the keybinding editor
 //   ?solo=<track index>           solo one track
 //   ?error=<text>                 show an error toast
+//   ?nogame                       WWM mode can't find the game window
+//   ?remaining                    the time shows time left (clicks #time)
+//   ?menu                         open the playlist menu
 //   ?notransition                 disable CSS transitions (headless capture
 //                                 can otherwise freeze controls mid-animation)
 //   ?animtime=<ms>                freeze every CSS animation at that time (headless
@@ -46,6 +49,8 @@ export async function createMockApi(onEvent) {
     if (params.get("tab")) document.querySelector(`[data-tab="${params.get("tab")}"]`)?.click();
     if (params.get("click")) document.getElementById(params.get("click"))?.click();
     if (params.has("keys")) document.getElementById("open-keys")?.click();
+    if (params.has("remaining")) document.getElementById("time")?.click();
+    if (params.has("menu")) document.getElementById("playlist-menu-button")?.click();
     if (params.has("contextmenu")) {
       const song = document.querySelectorAll(".song")[Number(params.get("contextmenu"))];
       const rect = song?.getBoundingClientRect();
@@ -76,7 +81,29 @@ export async function createMockApi(onEvent) {
     add_files: async () => snapshotState(),
     clear_playlist: async () => ({ ...snapshotState(), files: [], current: -1, now_playing: -1 }),
     import_playlist: async () => snapshotState(),
-    switch_playlist: async () => snapshotState(),
+    switch_playlist: async (name) => { state.playlist = name; return snapshotState(); },
+    new_playlist: async (name) => {
+      state.playlists = [...state.playlists, name].sort();
+      Object.assign(state, { playlist: name, files: [], current: -1, now_playing: -1 });
+      return snapshotState();
+    },
+    rename_playlist: async (name) => {
+      state.playlists = state.playlists.map((n) => (n === state.playlist ? name : n)).sort();
+      state.playlist = name;
+      return snapshotState();
+    },
+    delete_playlist: async () => {
+      state.playlists = state.playlists.filter((n) => n !== state.playlist);
+      state.playlist = state.playlists[0] ?? "My Playlist";
+      return snapshotState();
+    },
+    sort_playlist: async (by) => {
+      const key = { title: (f) => f.title, artist: (f) => f.artist, length: (f) => f.duration ?? 1e9,
+        fit: (f) => -(f.in_range ?? -1) }[by];
+      state.files.sort((a, b) => (key(a) < key(b) ? -1 : key(a) > key(b) ? 1 : 0));
+      return snapshotState();
+    },
+    game_running: async () => !params.has("nogame"),
     check_for_update: async () => snapshotState().update,
     install_update: async () => snapshotState().update,
     save_playlist: async () => true,

@@ -180,7 +180,7 @@ impl KeyMethod {
 }
 
 #[cfg(windows)]
-pub use windows_impl::GameKeys;
+pub use windows_impl::{game_running, GameKeys};
 
 #[cfg(windows)]
 mod windows_impl {
@@ -214,15 +214,24 @@ mod windows_impl {
         unsafe { MapVirtualKeyW(vk as u32, MAPVK_VK_TO_VSC) }
     }
 
+    fn game_window() -> Option<HWND> {
+        GAME_WINDOW_TITLES
+            .iter()
+            .map(|title| {
+                let wide: Vec<u16> = title.encode_utf16().chain([0]).collect();
+                unsafe { FindWindowW(std::ptr::null(), wide.as_ptr()) }
+            })
+            .find(|h| !h.is_null())
+    }
+
+    /// Whether the game's window exists (the page shows it in WWM mode).
+    pub fn game_running() -> bool {
+        game_window().is_some()
+    }
+
     impl GameKeys {
         pub fn new(bindings: &Keybindings, method: KeyMethod) -> Result<Self, String> {
-            let window = GAME_WINDOW_TITLES
-                .iter()
-                .map(|title| {
-                    let wide: Vec<u16> = title.encode_utf16().chain([0]).collect();
-                    unsafe { FindWindowW(std::ptr::null(), wide.as_ptr()) }
-                })
-                .find(|h| !h.is_null())
+            let window = game_window()
                 .ok_or("Where Winds Meet is not running.\nPlease run the game then try again.")?;
             let mut keys = [None; 128];
             for (note, text) in bindings.note_map() {

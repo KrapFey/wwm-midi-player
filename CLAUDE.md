@@ -104,7 +104,8 @@ its exe (Program Files; it runs elevated, so that's writable).
   stale generations. Dropping an engine joins its thread while the lock is held, which is safe
   exactly because of that rule.
 - **Shell** (`api::Shell`) is everything needing real windows - dialogs, Explorer, the mini
-  player, opening URLs, running an update's installer - so `Api` is testable with a fake.
+  player, opening URLs, running an update's installer, whether the game's window exists
+  (`game_running`, polled by the page every 2s in WWM mode) - so `Api` is testable with a fake.
 - **Drag & drop.** Tauri's native file drop (window `DragDrop` events) gives real paths →
   `Api::add_paths`, and Enter/Leave become `drag` events that show the page's drop overlay. On
   Windows native file drop disables HTML5 drag-and-drop in the page, so reordering songs uses
@@ -161,7 +162,10 @@ track. `js/color.js`'s `lighter`/`darker` implement Qt's `QColor.lighter/darker`
 The idle keyboard is drawn once to an offscreen canvas; frames repaint only sounding keys (and the
 black keys beside a sounding white key). In WWM mode (`setRange`), keys outside 48–83 are dimmed,
 out-of-range notes drawn faded/dashed, and the key each sounding out-of-range note folds onto is
-outlined (`foldNote` mirrors `keys::fold`).
+outlined (`foldNote` mirrors `keys::fold`). Every C gets a faint line and a "C4"-style label
+(time grid lines only on hud skins). In WWM mode `Visualizer.upcoming` feeds the "next keys" strip
+above the keyboard (`app.js#renderUpcoming`): the next chords folded and mapped through the
+keybindings the same way `keys.rs` does, so it shows the exact keys the game receives.
 
 ## Skins & themes (src-tauri/data/skins.json, js/skin.js, css/app.css)
 
@@ -217,7 +221,11 @@ the defaults (`keys::merge`), so a missing/corrupt/partial file falls back per e
   Saved on main-window close and on exit. Restoring the selection counts only files that still
   exist before the saved index, so the same song stays selected; it isn't marked "now playing".
 - Playlist library: `playlists\<name>.m3u`; the open one is rewritten on every change; Import
-  copies an outside .m3u in under a unique name. `.m3u` reading handles a UTF-8 BOM, the Windows
+  copies an outside .m3u in under a unique name. The playlist menu (⋯) also creates, renames
+  (the file; a change of case alone isn't a clash), deletes (the last one leaves an empty
+  "My Playlist") and sorts (`sort_playlist`: title/artist/length/fit, unanalyzed songs last, the
+  selected and playing songs kept). Song entries carry `best_range` (what Auto-fit would reach)
+  and `unreadable` (analysis failed, or the song failed to play) for the list's badges. `.m3u` reading handles a UTF-8 BOM, the Windows
   ANSI code page, and paths relative to the playlist.
 - Updates (`updater.rs`): a quiet check at launch + Settings → Updates; downloads
   `wwm-player-setup.exe` only from this repo's releases, verifies size + SHA-256 (GitHub's asset

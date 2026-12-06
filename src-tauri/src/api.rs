@@ -37,6 +37,8 @@ pub trait Shell: Send + Sync {
     fn show_main_window(&self);
     fn open_url(&self, url: &str);
     fn run_installer_and_quit(&self, installer: &Path);
+    /// Whether Where Winds Meet's window exists.
+    fn game_running(&self) -> bool;
 }
 
 pub type Emit = Arc<dyn Fn(&str, Value) + Send + Sync>;
@@ -288,6 +290,11 @@ impl Api {
             "save_playlist" => json!(self.save_playlist()),
             "import_playlist" => self.import_playlist(),
             "switch_playlist" => self.switch_playlist(&arg_str(args, 0)?),
+            "new_playlist" => self.new_playlist(&arg_str(args, 0)?),
+            "rename_playlist" => self.rename_playlist(&arg_str(args, 0)?),
+            "delete_playlist" => self.delete_playlist(),
+            "sort_playlist" => self.sort_playlist(&arg_str(args, 0)?),
+            "game_running" => json!(self.shell.game_running()),
             "set_transpose" => self.set_transpose(arg_i64(args, 0)?),
             "auto_transpose" => self.auto_transpose(),
             "toggle_mini_player" => {
@@ -515,6 +522,115 @@ impl Api {
             self.open_playlist(name);
         }
         self.get_state()
+    }
+
+    /// Start an empty playlist and open it.
+    fn new_playlist(&self, wanted: &str) -> Value {
+        let name = unique_playlist_name(&self.config.playlists, wanted);
+        if let Err(e) = write_m3u(&self.playlist_path(&name), &[]) {
+            self.status(format!("Couldn't create the playlist.\n{e}"));
+            return self.get_state();
+        }
+        self.open_playlist(&name);
+        self.emit_state(true);
+        self.get_state()
+    }
+
+    /// Rename the open playlist (its file); playback carries on.
+    fn rename_playlist(&self, wanted: &str) -> Value {
+        let mut inner = self.inner.lock().unwrap();
+        let old = inner.playlist.clone();
+        let cleaned = clean_playlist_name(wanted);
+        // A change of case only is the same file on Windows: no " 2" for that.
+        let name = if cleaned.to_lowercase() == old.to_lowercase() {
+            cleaned
+        } else {
+            unique_playlist_name(&self.config.playlists, wanted)
+        };
+        if name != old {
+            match std::fs::rename(self.playlist_path(&old), self.playlist_path(&name)) {
+                Ok(()) => inner.playlist = name,
+                Err(e) => self.status(format!("Couldn't rename the playlist.\n{e}")),
+            }
+        }
+        drop(inner);
+        self.emit_state(false);
+        self.get_state()
+    }
+
+    /// Delete the open playlist's file and open another (a new empty one if it was the last).
+    fn delete_playlist(&self) -> Value {
+        let old = self.inner.lock().unwrap().playlist.clone();
+        if let Err(e) = std::fs::remove_file(self.playlist_path(&old)) {
+            self.status(format!("Couldn't delete the playlist.\n{e}"));
+            return self.get_state();
+        }
+        let next = match list_playlists(&self.config.playlists).first() {
+            Some(name) => name.clone(),
+            None => {
+                let _ = write_m3u(&self.playlist_path(DEFAULT_PLAYLIST), &[]);
+                DEFAULT_PLAYLIST.to_string()
+            }
+        };
+        self.open_playlist(&next);
+        self.emit_state(true);
+        self.get_state()
+    }
+
+    /// Reorder the playlist by "title", "artist", "length" (shortest first) or
+    /// "fit" (best WWM fit first); unanalyzed songs go last. Saved like a drag.
+    fn sort_playlist(&self, by: &str) -> Value {
+        {
+            let mut inner = self.inner.lock().unwrap();
+            let current = inner.files.get(inner.current.max(0) as usize).cloned();
+            let playing = inner.files.get(inner.now_playing.max(0) as usize).cloned();
+            let key = |inner: &Inner, path: &str| -> (bool, f64, String) {
+                let (artist, title) = track_info(path);
+                let analysis = inner.analyses.get(path).cloned().flatten();
+                let number = match by {
+                    "length" => analysis.as_ref().map(|a| a.duration),
+                    "fit" => analysis
+                        .as_ref()
+                        .map(|a| -a.playable_fraction(inner.transpose_of(path))),
+                    _ => Some(0.0),
+                };
+                let text = match by {
+                    "artist" => format!("{artist}\n{title}"),
+                    _ => format!("{title}\n{artist}"),
+                };
+                (number.is_none(), number.unwrap_or(0.0), text.to_lowercase())
+            };
+            let mut keyed: Vec<_> = inner
+                .files
+                .iter()
+                .map(|p| (key(&inner, p), p.clone()))
+                .collect();
+            keyed.sort_by(|(a, _), (b, _)| {
+                a.0.cmp(&b.0)
+                    .then(a.1.total_cmp(&b.1))
+                    .then_with(|| a.2.cmp(&b.2))
+            });
+            inner.files = keyed.into_iter().map(|(_, p)| p).collect();
+            let find = |inner: &Inner, path: &Option<String>, fallback: i64| {
+                path.as_ref()
+                    .filter(|_| fallback >= 0)
+                    .and_then(|p| inner.files.iter().position(|f| f == p))
+                    .map_or(fallback, |i| i as i64)
+            };
+            inner.current = find(&inner, &current, inner.current);
+            inner.now_playing = find(&inner, &playing, inner.now_playing);
+            self.save_playlist_file(&inner);
+        }
+        self.emit_state(true);
+        self.get_state()
+    }
+
+    fn playlist_path(&self, name: &str) -> PathBuf {
+        self.config.playlists.join(format!("{name}.m3u"))
+    }
+
+    fn status(&self, message: String) {
+        (self.emit)("status", json!({ "message": message }));
     }
 
     fn open_playlist(&self, name: &str) {
@@ -1110,6 +1226,8 @@ impl Api {
         self.stop(inner);
         (self.emit)("error", json!({"message": message}));
         inner.failed.insert(path.to_string());
+        inner.analyses.insert(path.to_string(), None); // the list marks it
+        (self.emit)("details", json!([file_entry(inner, path)]));
         let random = next_random(inner);
         match next_track_index(
             inner.current,
@@ -1178,11 +1296,16 @@ fn analyze_file(path: &str) -> Option<Arc<Analysis>> {
 fn file_entry(inner: &Inner, path: &str) -> Value {
     let (artist, title) = track_info(path);
     let shift = inner.transpose_of(path);
-    let analysis = inner.analyses.get(path).cloned().flatten();
+    let known = inner.analyses.get(path);
+    let analysis = known.cloned().flatten();
     json!({"path": path, "title": title, "artist": artist, "transpose": shift,
            "duration": analysis.as_ref().map(|a| a.duration),
            "tracks": analysis.as_ref().map(|a| a.track_count),
-           "in_range": analysis.as_ref().map(|a| a.playable_fraction(shift))})
+           "in_range": analysis.as_ref().map(|a| a.playable_fraction(shift)),
+           // What Auto-fit would reach, so the list can say when it helps.
+           "best_range": analysis.as_ref().map(|a| a.playable_fraction(a.best_transpose())),
+           // Analyzed and couldn't be read (gone, damaged), or failed to play.
+           "unreadable": matches!(known, Some(None))})
 }
 
 fn shifts_of(inner: &Inner) -> (i32, i32) {

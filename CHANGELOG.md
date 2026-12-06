@@ -2,6 +2,37 @@
 
 All notable changes to this project are documented here.
 
+## [Unreleased]
+
+### Added
+
+- **Audio | WWM selector** next to the play controls, replacing the small switch, and in WWM
+  mode a live **"Game found" / "Game not running"** indicator, so you know before pressing play.
+- **Next keys strip** (WWM mode): the next chords shown above the keyboard as the game keys
+  that play them (⇧ = Shift, ^ = Ctrl), with the current one lit.
+- **Playlist menu** (⋯ next to the playlist picker): new, rename, delete, import, export, remove
+  all songs, and **sort** by title, artist, length or WWM fit.
+- Song count and total length under the playlist picker ("3 of 12 songs" while searching).
+- The playing song's WWM fit and transpose next to its title in the bottom bar.
+- Click the time to show time left instead of elapsed.
+- A drag grip on songs when you hover them.
+- Octave labels (C1-C8) on the keyboard and faint octave lines over the falling notes.
+
+### Changed
+
+- **Settings** is a proper window with sections (Appearance, Where Winds Meet, Updates) and a
+  full list of keyboard shortcuts, including F8-F11.
+- WWM fit badges are colored only in WWM mode (grey in Audio mode, where they don't matter),
+  show the transpose, and get an ↑ when Auto-fit would fit the song noticeably better.
+- Shuffle, repeat, previous and next are easier to see: they no longer look disabled, and
+  shuffle/repeat light up clearly when on.
+- Import, export and clearing the playlist moved from the toolbar into the playlist menu.
+
+### Fixed
+
+- Songs that can't be read (moved, renamed or damaged files) are marked "can't read" in the
+  playlist instead of showing nothing.
+
 ## [4.1.0] - 2026-12-06
 
 ### Added

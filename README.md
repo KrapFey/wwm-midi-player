@@ -22,8 +22,10 @@ and artists are parsed from filenames in `Artist - Title.mid` form.
 
 Playlists live as `.m3u` files in a `playlists` folder next to the app. The
 open playlist saves itself on every change and reopens on launch; switch
-playlists from the dropdown above the search box. **Import** (folder button)
-copies any `.m3u` in as a new playlist, and **Export** saves a copy anywhere.
+playlists from the dropdown above the search box. The **⋯** menu next to it
+creates, renames and deletes playlists, sorts the songs (by title, artist,
+length or WWM fit), **Import**s any `.m3u` as a new playlist and **Export**s
+a copy anywhere. Drag songs by their grip to reorder them.
 
 ![Right-click menu and per-song details](docs/screenshots/playlist_context_menu.png)
 
@@ -38,8 +40,9 @@ copies any `.m3u` in as a new playlist, and **Export** saves a copy anywhere.
 
   ![WWM mode without the game running shows a clear error](docs/screenshots/wwm_mode_error.png)
 
-Switch between the two anytime with the toggle in the now-playing bar or
-the F8 hotkey.
+Switch between the two anytime with the **Audio | WWM** selector next to the
+play controls or the F8 hotkey. In WWM mode it shows whether the game is
+running, so you know before you press play.
 
 ### Made for WWM
 
@@ -49,6 +52,10 @@ outside that range get shifted by whole octaves to fit.
 - **Playable range view** — in WWM mode the visualizer dims the keys the
   game can't play, fades out-of-range notes, and outlines the key each one
   actually lands on.
+- **Next keys** — in WWM mode a strip above the keyboard shows the next
+  chords as the game keys that play them (⇧ = Shift, ^ = Ctrl).
+- **Fit badges** — each song's share of notes in range: green, amber or red
+  in WWM mode, with an ↑ when Auto-fit would do noticeably better.
 - **Per-song transpose** — shift a song up or down by semitones, or press
   **Auto-fit** to pick the shift that keeps the most notes in range. It's
   remembered per song and applies in both modes, so Audio mode previews
@@ -97,7 +104,7 @@ Pick a look in Settings; every skin has a dark and a light theme:
 
 ### Remappable WWM key bindings
 
-Settings → **WWM keys → Configure…** opens a per-note grid so you can
+Settings → **Instrument keys → Configure…** opens a per-note grid so you can
 rebind any scale degree/register to a different key, matching your own
 in-game control scheme instead of the default Konghou layout.
 
@@ -126,7 +133,7 @@ player window.
 | Enter / Delete | Play / remove the selected song |
 | / | Search |
 | M | Mini player |
-| Ctrl+O / Ctrl+S | Add files / save playlist |
+| Ctrl+O / Ctrl+S | Add files / export playlist |
 
 ### Updates
 
@@ -174,12 +181,13 @@ cargo run --release          # or plain `cargo run` for a quick debug build
 1. Drop MIDI files or folders onto the window (or press **+**, or import an
    `.m3u` playlist).
 2. Double-click a song to play it.
-3. Toggle **WWM / Audio** in the now-playing bar to choose whether playback
-   simulates in-game keypresses (WWM mode requires *Where Winds Meet* to
-   already be running) or plays through your speakers.
+3. Pick **Audio** or **WWM** next to the play controls to choose whether
+   playback plays through your speakers or presses the keys in-game (WWM
+   mode requires *Where Winds Meet* to already be running).
 4. In the **Tracks** tab, mute or solo instruments and transpose the song
    into WWM's range.
-5. **Settings → WWM keys** to remap which keys each note sends in WWM mode.
+5. **Settings → Instrument keys** to remap which keys each note sends in WWM
+   mode.
 
 ## Contributing
 

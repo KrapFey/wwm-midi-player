@@ -179,23 +179,28 @@ pub fn list_playlists(folder: &Path) -> Vec<String> {
 /// A usable name based on wanted that no playlist has yet (Windows-forbidden
 /// characters dropped; " 2", " 3"... appended, case-insensitively).
 pub fn unique_playlist_name(folder: &Path, wanted: &str) -> String {
-    let cleaned: String = wanted
-        .chars()
-        .filter(|c| !"<>:\"/\\|?*".contains(*c) && !c.is_control())
-        .collect();
-    let base = cleaned.trim_matches(|c| c == ' ' || c == '.');
-    let base = if base.is_empty() { "Playlist" } else { base };
+    let base = clean_playlist_name(wanted);
     let taken: Vec<String> = list_playlists(folder)
         .iter()
         .map(|n| n.to_lowercase())
         .collect();
-    let mut name = base.to_string();
+    let mut name = base.clone();
     let mut number = 2;
     while taken.contains(&name.to_lowercase()) {
         name = format!("{base} {number}");
         number += 1;
     }
     name
+}
+
+/// wanted as a file name: Windows-forbidden characters dropped, "Playlist" if nothing is left.
+pub fn clean_playlist_name(wanted: &str) -> String {
+    let cleaned: String = wanted
+        .chars()
+        .filter(|c| !"<>:\"/\\|?*".contains(*c) && !c.is_control())
+        .collect();
+    let base = cleaned.trim_matches(|c| c == ' ' || c == '.');
+    if base.is_empty() { "Playlist" } else { base }.to_string()
 }
 
 #[cfg(test)]

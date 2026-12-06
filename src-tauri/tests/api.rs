@@ -38,6 +38,9 @@ impl Shell for FakeShell {
     fn show_main_window(&self) {}
     fn open_url(&self, _: &str) {}
     fn run_installer_and_quit(&self, _: &Path) {}
+    fn game_running(&self) -> bool {
+        true
+    }
 }
 
 #[derive(Default)]
@@ -389,6 +392,102 @@ fn playlist_library_autosaves_imports_and_switches() {
 }
 
 #[test]
+fn playlists_are_created_renamed_deleted_and_sorted() {
+    let h = harness();
+    let lib = |name: &str| h.path("lib").join(format!("{name}.m3u"));
+    assert_eq!(h.call("new_playlist", json!(["Gigs"]))["playlist"], "Gigs");
+    assert_eq!(
+        h.call("new_playlist", json!(["gigs"]))["playlist"],
+        "gigs 2"
+    );
+    // Sorting keeps the selected and playing songs on the same files.
+    let files = [
+        song(&h.path("Zed - Alpha.mid"), &[&[60, 60, 60]]), // longest, fits
+        song(&h.path("Abe - Beta.mid"), &[&[100]]),         // out of range
+        song(&h.path("Kim - Gamma.mid"), &[&[60, 100]]),    // half fits
+    ];
+    h.add(&files);
+    wait(|| h.state()["files"][2]["duration"].is_number());
+    h.call("play_index", json!([2]));
+    let order = |state: &Value| -> Vec<String> {
+        state["files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|f| f["title"].as_str().unwrap().to_string())
+            .collect()
+    };
+    let state = h.call("sort_playlist", json!(["artist"]));
+    assert_eq!(order(&state), ["Beta", "Gamma", "Alpha"]);
+    assert_eq!(state["now_playing"], 1);
+    assert_eq!(
+        order(&h.call("sort_playlist", json!(["fit"]))),
+        ["Alpha", "Gamma", "Beta"]
+    );
+    assert_eq!(
+        order(&h.call("sort_playlist", json!(["length"]))),
+        ["Beta", "Gamma", "Alpha"]
+    );
+    let state = h.call("sort_playlist", json!(["title"]));
+    assert_eq!(order(&state), ["Alpha", "Beta", "Gamma"]);
+    assert_eq!(state["now_playing"], 2);
+    let beta = &state["files"][1];
+    assert_eq!(
+        (beta["in_range"].as_f64(), beta["best_range"].as_f64()),
+        (Some(0.0), Some(1.0))
+    );
+    assert!(std::fs::read_to_string(lib("gigs 2"))
+        .unwrap()
+        .starts_with(&files[0]));
+    // Rename keeps the songs; a change of case alone isn't a clash.
+    assert_eq!(
+        h.call("rename_playlist", json!(["Живое"]))["playlist"],
+        "Живое"
+    );
+    assert_eq!(
+        h.call("rename_playlist", json!(["ЖИВОЕ"]))["playlist"],
+        "ЖИВОЕ"
+    );
+    assert_eq!(
+        h.call("rename_playlist", json!(["Gigs"]))["playlist"],
+        "Gigs 2"
+    );
+    assert!(lib("Gigs 2").exists() && h.state()["files"].as_array().unwrap().len() == 3);
+    // Delete opens another; deleting the last leaves an empty default.
+    let state = h.call("delete_playlist", json!([]));
+    assert!(!lib("Gigs 2").exists() && state["playlist"] != "Gigs 2");
+    while h.state()["playlists"].as_array().unwrap().len() > 1 {
+        h.call("delete_playlist", json!([]));
+    }
+    let state = h.call("delete_playlist", json!([]));
+    assert_eq!(
+        (
+            state["playlist"].as_str(),
+            state["playlists"].as_array().unwrap().len()
+        ),
+        (Some("My Playlist"), 1)
+    );
+}
+
+#[test]
+fn unreadable_songs_are_marked_in_the_list() {
+    let h = harness();
+    std::fs::write(h.path("broken.mid"), b"not midi").unwrap();
+    let good = song(&h.path("good.mid"), &[&[60]]);
+    h.add(&[h.path("broken.mid").to_string_lossy().into(), good]);
+    wait(|| h.state()["files"][1]["duration"].is_number());
+    let state = h.state();
+    assert_eq!(
+        (
+            state["files"][0]["unreadable"].as_bool(),
+            state["files"][1]["unreadable"].as_bool()
+        ),
+        (Some(true), Some(false))
+    );
+    assert_eq!(h.call("game_running", json!([])), true);
+}
+
+#[test]
 fn notes_are_sent_once_per_song_and_restarts_send_only_shifts() {
     let h = harness();
     h.add(&[song(&h.path("a.mid"), &[&[60u8; 40]])]);
@@ -418,13 +517,32 @@ fn notes_are_sent_once_per_song_and_restarts_send_only_shifts() {
 #[test]
 fn details_come_in_batches_state_events_stay_small_and_key_method_persists() {
     let h = harness();
-    let files: Vec<String> = (0..3).map(|i| song(&h.path(&format!("{i}.mid")), &[&[60]])).collect();
+    let files: Vec<String> = (0..3)
+        .map(|i| song(&h.path(&format!("{i}.mid")), &[&[60]]))
+        .collect();
     h.add(&files);
     wait(|| h.count("details") >= 1);
-    let details = h.events.lock().unwrap().iter().find(|(n, _)| n == "details").unwrap().1.clone();
+    let details = h
+        .events
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|(n, _)| n == "details")
+        .unwrap()
+        .1
+        .clone();
     assert_eq!(details.as_array().map(Vec::len), Some(3)); // one event for the whole folder
     h.call("set_skin", json!(["cyberpunk"]));
-    let state = h.events.lock().unwrap().iter().rev().find(|(n, _)| n == "state").unwrap().1.clone();
+    let state = h
+        .events
+        .lock()
+        .unwrap()
+        .iter()
+        .rev()
+        .find(|(n, _)| n == "state")
+        .unwrap()
+        .1
+        .clone();
     assert!(state.get("skins").is_none() && state.get("files").is_none()); // nothing unchanged resent
     assert_eq!(state["skin"], "cyberpunk");
     h.call("set_key_method", json!(["send"]));
