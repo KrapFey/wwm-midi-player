@@ -15,11 +15,15 @@ plays.
 ### Playlist
 
 Drop MIDI files or whole folders onto the window (or press **+**), search by
-title or artist, shuffle and repeat, and save/load playlists as `.m3u`
-files. Drag songs to reorder them; right-click a song to play it, show it in
-Explorer, or remove it. Each song shows its length, instrument-track count,
-and how much of it fits WWM's playable range. Titles and artists are parsed
-from filenames in `Artist - Title.mid` form.
+title or artist, shuffle and repeat. Drag songs to reorder them; right-click a
+song to play it, show it in Explorer, or remove it. Each song shows its length,
+instrument-track count, and how much of it fits WWM's playable range. Titles
+and artists are parsed from filenames in `Artist - Title.mid` form.
+
+Playlists live as `.m3u` files in a `playlists` folder next to the app. The
+open playlist saves itself on every change and reopens on launch; switch
+playlists from the dropdown above the search box. **Import** (folder button)
+copies any `.m3u` in as a new playlist, and **Export** saves a copy anywhere.
 
 ![Right-click menu and per-song details](docs/screenshots/playlist_context_menu.png)
 
@@ -123,6 +127,13 @@ player window.
 | / | Search |
 | M | Mini player |
 | Ctrl+O / Ctrl+S | Add files / save playlist |
+
+### Updates
+
+On launch the player checks GitHub for a newer release and tells you if
+there is one. **Settings → Updates** downloads the installer, verifies it,
+runs it, and closes the player so it can update (running from source, it
+opens the release page instead). Your playlists and settings are kept.
 
 ### Settings persistence
 

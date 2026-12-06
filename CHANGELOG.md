@@ -2,7 +2,7 @@
 
 All notable changes to this project are documented here.
 
-## [Unreleased]
+## [3.0.0] - 2026-12-06
 
 ### Changed
 
@@ -12,6 +12,18 @@ All notable changes to this project are documented here.
 
 ### Added
 
+- **Playlist library**: playlists are kept as `.m3u` files in a `playlists` folder next to the
+  app. The open playlist saves itself on every change and reopens on launch; pick another one
+  from the dropdown above the search box. **Import** (folder button) copies any `.m3u` in as a
+  new playlist, never overwriting one; the save button now exports a copy. Your existing
+  playlist becomes "My Playlist".
+- **Update from the app**: the player checks GitHub for a newer release on launch and tells
+  you if there is one. Settings > Updates downloads the installer, verifies it, runs it, and
+  closes the player so it can update.
+- Unplayable songs (corrupt files, files without notes) are skipped instead of stopping the
+  playlist.
+- Previous wraps around to the last song when repeat is on.
+- Switching between Audio and WWM mode mid-song switches the playing song right away.
 - Drag & drop MIDI files or whole folders onto the window; remove and drag-to-reorder songs;
   right-click a song to play it, show it in Explorer, or remove it.
 - Keyboard shortcuts: Space, arrow keys (seek / volume), Enter, Delete, `/` (search), `M`
@@ -49,6 +61,21 @@ All notable changes to this project are documented here.
 
 ### Fixed
 
+- Notes that never stopped ringing in Audio mode, in files that end notes the common
+  "velocity 0" way.
+- Double-clicking a song not playing it.
+- Songs moving on before the progress bar reached the end (the length counted silent padding
+  after the last note).
+- Transposing changing the drum sounds in Audio mode.
+- An empty MIDI file on repeat restarting thousands of times a second.
+- Settings and the SoundFont not being found when the app was started from another folder,
+  and settings being lost on close.
+- A damaged settings file crashing the app on launch; each bad value now falls back alone.
+- The wrong song being selected after a restart when an earlier song's file was gone.
+- `.m3u` files saved by Notepad (BOM) or other players (ANSI encoding, relative paths) loading
+  wrongly or not at all.
+- Quick repeated arrow-key seeks not adding up.
+- Seeking and transposing big songs pausing the sound for over a second.
 - Pausing now freezes the progress bar exactly where you paused (it used to keep creeping to the
   next note, which could even still sound), and resuming continues from that exact spot.
 - Seeking by clicking the progress bar no longer makes the bar jump back and forth, and responds
@@ -98,4 +125,5 @@ All notable changes to this project are documented here.
 - Installer's post-install "Launch app" step failing with *"CreateProcess failed; code 740"*
   on the app's elevation-required executable.
 
+[3.0.0]: https://github.com/KrapFey/wwm-midi-player/compare/v2.0.0...v3.0.0
 [2.0.0]: https://github.com/KrapFey/wwm-midi-player/compare/v1.5...v2.0.0
