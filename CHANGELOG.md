@@ -2,7 +2,7 @@
 
 All notable changes to this project are documented here.
 
-## [Unreleased]
+## [4.1.0] - 2026-12-06
 
 ### Added
 
@@ -178,6 +178,7 @@ All notable changes to this project are documented here.
 - Installer's post-install "Launch app" step failing with *"CreateProcess failed; code 740"*
   on the app's elevation-required executable.
 
+[4.1.0]: https://github.com/KrapFey/wwm-midi-player/compare/v4.0.0...v4.1.0
 [4.0.0]: https://github.com/KrapFey/wwm-midi-player/compare/v3.0.1...v4.0.0
 [3.0.1]: https://github.com/KrapFey/wwm-midi-player/compare/v3.0.0...v3.0.1
 [3.0.0]: https://github.com/KrapFey/wwm-midi-player/compare/v2.0.0...v3.0.0
