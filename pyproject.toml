@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "wwm-midi-player"
-version = "3.0.0"
+version = "3.0.1"
 description = "A simple application for playing MIDI files in WWM"
 readme = "README.md"
 # Capped below 3.14: pyaudio (a transitive dependency via tinysoundfont) has no

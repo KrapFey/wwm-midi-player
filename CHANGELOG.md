@@ -2,6 +2,18 @@
 
 All notable changes to this project are documented here.
 
+## [3.0.1] - 2026-12-06
+
+### Changed
+
+- **Faster launches**: song details (length, tracks, WWM range) are remembered between launches,
+  so a big playlist shows them almost instantly instead of re-reading every file (a 470-song
+  library: under half a second instead of about 9 seconds). Changed files are read again.
+- **Faster seeking and transposing on big songs**: the falling notes are loaded once per song;
+  seeking, transposing and switching mode no longer resend them.
+- Smoother interface with big playlists and dense songs: the song list updates in place instead
+  of being rebuilt, and the piano keyboard is no longer redrawn from scratch every frame.
+
 ## [3.0.0] - 2026-12-06
 
 ### Changed
@@ -125,5 +137,6 @@ All notable changes to this project are documented here.
 - Installer's post-install "Launch app" step failing with *"CreateProcess failed; code 740"*
   on the app's elevation-required executable.
 
+[3.0.1]: https://github.com/KrapFey/wwm-midi-player/compare/v3.0.0...v3.0.1
 [3.0.0]: https://github.com/KrapFey/wwm-midi-player/compare/v2.0.0...v3.0.0
 [2.0.0]: https://github.com/KrapFey/wwm-midi-player/compare/v1.5...v2.0.0

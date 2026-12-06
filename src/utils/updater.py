@@ -17,7 +17,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import BinaryIO
 
-APP_VERSION: str = "3.0.0"  # keep in sync with pyproject.toml (a test checks)
+APP_VERSION: str = "3.0.1"  # keep in sync with pyproject.toml (a test checks)
 REPO: str = "KrapFey/wwm-midi-player"
 LATEST_RELEASE_API: str = f"https://api.github.com/repos/{REPO}/releases/latest"
 RELEASES_PAGE: str = f"https://github.com/{REPO}/releases/latest"
