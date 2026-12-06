@@ -197,6 +197,7 @@ class KeyManager(metaclass=Singleton):
 
     def __save_keybindings(self) -> None:
         """Save current keybinding."""
+        self.__cache.parent.mkdir(parents=True, exist_ok=True)
         with self.__cache.open("w", encoding="utf-8") as f:
             json.dump(self.__bindings, f, indent=4)
 

@@ -8,6 +8,9 @@ import ctypes
 import json
 import os
 import subprocess
+import threading
+import webbrowser
+from pathlib import Path
 
 import keyboard
 import webview
@@ -130,6 +133,26 @@ class Desktop:
         self.main.restore()
         self.main.show()
 
+    def open_url(self, url: str) -> None:
+        """Open a web page in the default browser.
+
+        Args:
+            url: The page to open.
+        """
+        webbrowser.open(url)
+
+    def run_installer_and_quit(self, installer: Path) -> None:
+        """Start the update's installer, then close the app so it can replace the files.
+
+        Closing goes through the normal window-closing path, so settings are
+        saved first. The installer's last page offers to launch the new version.
+
+        Args:
+            installer: The downloaded, verified installer.
+        """
+        subprocess.Popen([str(installer)])  # noqa: S603 - our own verified release installer
+        self.main.destroy()
+
     # --- Window events -----------------------------------------------------
 
     def __on_main_loaded(self) -> None:
@@ -140,6 +163,9 @@ class Desktop:
         """
         self.main.dom.document.events.drop += DOMEventHandler(
             self.__on_drop, prevent_default=True, stop_propagation=True)
+        # Look for a newer release once per launch, quietly (no toast if offline).
+        threading.Thread(target=self.api.check_for_update, kwargs={"quiet": True},
+                         name="update-check", daemon=True).start()
 
     def __on_drop(self, event: dict) -> None:
         """Add dropped MIDI files/folders to the playlist.

@@ -63,6 +63,8 @@ function refreshSkin() {
 // ---- Rendering ------------------------------------------------------------
 
 function render() {
+  renderPlaylists();
+  renderUpdate();
   renderSongs();
   renderNowPlaying();
   renderTracks();
@@ -82,6 +84,46 @@ function queueRenderSongs() {
 
 function rangeClass(fraction) {
   return fraction >= 0.95 ? "good" : fraction >= 0.8 ? "fair" : "poor";
+}
+
+function renderUpdate() {
+  const update = state.update;
+  const button = $("update-button");
+  const busy = {
+    checking: "Checking…",
+    downloading: `Downloading ${Math.round(update.progress * 100)}%`,
+    installing: "Starting installer…",
+  }[update.busy];
+  $("update-status").textContent = busy
+    ?? (update.available ? `v${update.latest} available` : `v${update.current}`);
+  $("update-status").title = update.error;
+  button.disabled = Boolean(update.busy);
+  button.textContent = !update.available ? "Check" : update.can_install ? "Install" : "Download";
+}
+
+async function onUpdateButton() {
+  const update = state.update;
+  if (!update.available) {
+    state.update = await api.check_for_update(false);
+  } else if (!update.can_install
+      || confirm(`Install version ${update.latest}?\n\nThe installer will be downloaded and `
+        + "started, and the player will close so it can be updated.")) {
+    state.update = await api.install_update();
+  }
+  renderUpdate();
+}
+
+function renderPlaylists() {
+  const select = $("playlist-select");
+  select.replaceChildren(...state.playlists.map((name) => new Option(name, name)));
+  select.value = state.playlist;
+}
+
+async function switchPlaylist(name) {
+  applyState(await api.switch_playlist(name));
+  selected = state.current;
+  visualizer.clear();
+  renderSongs();
 }
 
 function renderSongs() {
@@ -104,6 +146,18 @@ function renderSongs() {
     return [item];
   }));
   $("empty-songs").classList.toggle("hidden", state.files.length > 0);
+}
+
+/**
+ * Move the selection highlight without rebuilding the list. Rebuilding on a
+ * click swaps the row out from under the second click of a double-click, and
+ * the browser then never fires dblclick (so double-click-to-play broke).
+ */
+function selectSong(index) {
+  selected = index;
+  for (const item of $("song-list").children) {
+    item.classList.toggle("selected", Number(item.dataset.index) === index);
+  }
 }
 
 /** Duration · track count · WWM-range badge, once the backend has analyzed the file. */
@@ -278,6 +332,10 @@ function onEvent(name, payload) {
     case "status":
       showToast(payload.message, "info");
       break;
+    case "update":
+      state.update = payload;
+      renderUpdate();
+      break;
   }
 }
 
@@ -321,8 +379,7 @@ async function playlistAction(action, index) {
 function openContextMenu(event, index) {
   event.preventDefault();
   menuIndex = index;
-  selected = index;
-  renderSongs();
+  selectSong(index);
   const menu = $("context-menu");
   menu.classList.remove("hidden");
   menu.style.left = `${Math.min(event.clientX, window.innerWidth - menu.offsetWidth - 4)}px`;
@@ -334,9 +391,7 @@ function bindSongList() {
   const songAt = (event) => event.target.closest(".song");
   list.addEventListener("click", (event) => {
     const song = songAt(event);
-    if (!song) return;
-    selected = Number(song.dataset.index);
-    renderSongs();
+    if (song) selectSong(Number(song.dataset.index));
   });
   list.addEventListener("dblclick", (event) => {
     const song = songAt(event);
@@ -477,10 +532,22 @@ function setVolume(value) {
   api.set_volume(state.volume);
 }
 
+/**
+ * Seek by a step from the shown position. The clock moves right away (like a
+ * progress-bar drag), so quick repeated presses add up instead of each one
+ * starting from where the backend hasn't caught up yet.
+ */
+function seekBy(seconds) {
+  if (!state.playing) return;
+  const target = Math.max(0, Math.min(state.duration, position() + seconds));
+  clock.set({ position: target, playing: clock.playing });
+  api.seek(target);
+}
+
 const SHORTCUTS = {
   " ": () => api.play_pause(),
-  ArrowLeft: () => state.playing && api.seek(Math.max(0, position() - SEEK_STEP_SECONDS)),
-  ArrowRight: () => state.playing && api.seek(Math.min(state.duration, position() + SEEK_STEP_SECONDS)),
+  ArrowLeft: () => seekBy(-SEEK_STEP_SECONDS),
+  ArrowRight: () => seekBy(SEEK_STEP_SECONDS),
   ArrowUp: () => setVolume(state.volume + VOLUME_STEP),
   ArrowDown: () => setVolume(state.volume - VOLUME_STEP),
   Enter: () => selected >= 0 && api.play_index(selected),
@@ -527,9 +594,11 @@ function bindUi() {
   bindSongList();
   bindFileDrop();
   $("add-files").addEventListener("click", addFiles);
+  $("playlist-select").addEventListener("change", (event) => switchPlaylist(event.target.value));
   $("load-playlist").addEventListener("click", async () => {
-    applyState(await api.load_playlist());
-    visualizer.clear();
+    const before = state.playlist;
+    applyState(await api.import_playlist());
+    if (state.playlist !== before) visualizer.clear();
   });
   $("save-playlist").addEventListener("click", SHORTCUTS.s);
   $("clear-playlist").addEventListener("click", async () => {
@@ -587,6 +656,7 @@ function bindUi() {
     refreshSkin();
   });
   $("open-keys").addEventListener("click", openKeyEditor);
+  $("update-button").addEventListener("click", onUpdateButton);
   $("close-keys").addEventListener("click", closeKeyEditor);
   $("keys-modal").addEventListener("click", (event) => {
     if (event.target === $("keys-modal")) closeKeyEditor();

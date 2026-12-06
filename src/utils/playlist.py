@@ -1,6 +1,7 @@
 """Pure playlist logic: shuffle/repeat navigation, index bookkeeping, and .m3u files."""
 
 import random
+import re
 from pathlib import Path
 
 MIDI_SUFFIXES: frozenset[str] = frozenset({".mid", ".midi"})
@@ -94,8 +95,47 @@ def write_m3u(path: Path, files: list[str]) -> None:
     path.write_text("".join(f"{file}\n" for file in files), encoding="utf-8")
 
 
+def list_playlists(folder: Path) -> list[str]:
+    """Return the names of the playlists stored in folder (its .m3u files, without extension).
+
+    Args:
+        folder: The app's playlist folder.
+
+    Returns:
+        The playlist names, sorted case-insensitively.
+    """
+    return sorted((p.stem for p in folder.glob("*.m3u") if p.is_file()), key=str.lower)
+
+
+def unique_playlist_name(folder: Path, wanted: str) -> str:
+    """Return a usable, unused playlist name based on wanted.
+
+    Characters Windows forbids in file names are dropped, and a taken name
+    gets " 2", " 3"... appended, so importing never overwrites a playlist.
+
+    Args:
+        folder: The app's playlist folder.
+        wanted: The preferred name, e.g. an imported file's name.
+
+    Returns:
+        A name whose .m3u doesn't exist yet in folder.
+    """
+    base: str = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "", wanted).strip(" .") or "Playlist"
+    taken: set[str] = {name.lower() for name in list_playlists(folder)}
+    name: str = base
+    number: int = 2
+    while name.lower() in taken:
+        name = f"{base} {number}"
+        number += 1
+    return name
+
+
 def read_m3u(path: Path) -> list[str]:
     """Load an .m3u playlist, skipping blank lines and #-comments (e.g. #EXTM3U).
+
+    Reads UTF-8 with or without a BOM (Notepad adds one), falling back to the
+    Windows ANSI code page that classic .m3u writers use. Relative entries are
+    relative to the playlist's own folder, as in every other player.
 
     Args:
         path: The playlist file to read.
@@ -103,5 +143,11 @@ def read_m3u(path: Path) -> list[str]:
     Returns:
         The playlist's file paths, in order.
     """
-    lines: list[str] = [line.strip() for line in path.read_text(encoding="utf-8").splitlines()]
-    return [line for line in lines if line and not line.startswith("#")]
+    data: bytes = path.read_bytes()
+    try:
+        text: str = data.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        text = data.decode("mbcs", errors="replace")
+    lines: list[str] = [line.strip() for line in text.splitlines()]
+    return [line if Path(line).is_absolute() else str(path.parent / line)
+            for line in lines if line and not line.startswith("#")]

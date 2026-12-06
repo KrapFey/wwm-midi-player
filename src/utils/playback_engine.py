@@ -8,6 +8,7 @@ call that web.api.Api runs on its own threading.Thread.
 import time
 from collections.abc import Callable
 from dataclasses import dataclass, field, replace
+from functools import lru_cache
 from pathlib import Path
 
 import mido
@@ -42,6 +43,9 @@ GAME_WINDOW_TITLES: tuple[str, ...] = ("yysls", GAME_NAME)
 # Longest single sleep while waiting for the next note: long rests are slept
 # in chunks this size so pause/stop take effect within it, not at the next note.
 MAX_SLEEP_SECONDS: float = 0.02
+# Parsed songs kept for instant seek/transpose restarts: the current song,
+# plus one more so flipping between two songs stays fast too.
+PARSE_CACHE_SIZE: int = 2
 
 
 def create_synth(soundfont: Path) -> tinysoundfont.Synth:
@@ -68,6 +72,57 @@ def create_synth(soundfont: Path) -> tinysoundfont.Synth:
     return synth
 
 
+@dataclass(frozen=True, slots=True)
+class ParsedSong:
+    """Everything playback precomputes from a MIDI file (shared read-only, so never mutate).
+
+    Attributes:
+        duration: Seconds until the last note ends.
+        events: Every note event, for the visualizer.
+        tracks: The tracks that produced notes, for the mute panel.
+        messages: The time-sorted playback stream.
+    """
+
+    duration: float
+    events: list[NoteEvent]
+    tracks: list[TrackSummary]
+    messages: list[PlaybackMessage]
+
+
+def parse_song(filename: str) -> ParsedSong:
+    """Parse and precompute a MIDI file, reusing the result while the file is unchanged.
+
+    A seek or transpose restarts the engine on the same song; re-parsing a
+    big file each time (over a second for a dense one) would delay sound.
+
+    Args:
+        filename: The MIDI file.
+
+    Returns:
+        The precomputed song.
+    """
+    stat = Path(filename).stat()
+    return _parse_song(filename, stat.st_mtime_ns, stat.st_size)
+
+
+@lru_cache(maxsize=PARSE_CACHE_SIZE)
+def _parse_song(filename: str, _mtime_ns: int, _size: int) -> ParsedSong:
+    """Parse and precompute a MIDI file; mtime/size only key the cache.
+
+    Args:
+        filename: The MIDI file.
+        _mtime_ns: Its modification time, so an edited file is re-read.
+        _size: Its size, likewise.
+
+    Returns:
+        The precomputed song.
+    """
+    midi: mido.MidiFile = mido.MidiFile(filename)
+    events: list[NoteEvent] = build_note_events(midi)
+    return ParsedSong(calculate_duration(midi), events, summarize_tracks(midi, events),
+                      build_playback_messages(midi))
+
+
 def _ignore(*_args: object) -> None:
     """Default no-op callback."""
 
@@ -85,6 +140,8 @@ class PlaybackCallbacks:
         on_clock_started: Parsing is done and the song clock starts advancing,
             from this position (start_offset) - until then the position is
             frozen, so a UI should not animate it yet.
+        on_unplayable: The file itself can't be played (unreadable, or no
+            notes), so a playlist can skip it; None reports it via on_error.
     """
 
     on_duration: Callable[[float], None] = field(default=_ignore)
@@ -93,6 +150,7 @@ class PlaybackCallbacks:
     on_error: Callable[[str], None] = field(default=_ignore)
     on_ended: Callable[[], None] = field(default=_ignore)
     on_clock_started: Callable[[float], None] = field(default=_ignore)
+    on_unplayable: Callable[[str], None]|None = None
 
 
 class PlaybackEngine:
@@ -227,12 +285,31 @@ class PlaybackEngine:
             chord_notes: The current tick's accumulated (channel, note,
                 velocity) tuples; appended to in place for a passing note_on.
         """
-        note: int = transposed(msg.note, self.__transpose)
+        note: int = self.__shifted(msg.channel, msg.note)
         if msg.type == "note_on" and msg.velocity > 0:
             if track not in self.__muted_tracks:
                 chord_notes.append((msg.channel, note, msg.velocity))
-        elif msg.type == "note_off" and self.__is_audio:
+        elif self.__is_audio:
+            # A note_off, or a note_on at velocity 0 - the common running-status
+            # way to end a note, which many files use for every note.
             synth.noteoff(msg.channel, note)
+
+    def __shifted(self, channel: int, note: int) -> int:
+        """Return note after the song's transpose.
+
+        In Audio mode drum-channel notes stay put: there a note number picks
+        a percussion instrument (kick, snare...), not a pitch.
+
+        Args:
+            channel: The note's MIDI channel.
+            note: The note number as written.
+
+        Returns:
+            The note number to play.
+        """
+        if self.__is_audio and channel == DRUM_CHANNEL:
+            return note
+        return transposed(note, self.__transpose)
 
     def __flush_tick_events(self, handle: int, synth: tinysoundfont.Synth|None,
                                   tick_events: list[tuple[int, mido.Message]],
@@ -332,13 +409,18 @@ class PlaybackEngine:
 
         Blocking; call it on a dedicated thread.
         """
+        unplayable: Callable[[str], None] = (self.__callbacks.on_unplayable
+                                             or self.__callbacks.on_error)
         try:
-            player: mido.MidiFile = mido.MidiFile(self.__filename)
+            song: ParsedSong = parse_song(self.__filename)
         except mido.midifiles.meta.KeySignatureError:
-            self.__callbacks.on_error("Invalid MIDI File.\nPlease select valid MIDI file.")
+            unplayable("Invalid MIDI File.\nPlease select valid MIDI file.")
             return
         except Exception as exc:  # noqa: BLE001 - surface any parse failure to the UI
-            self.__callbacks.on_error(f"Failed to load MIDI file.\n{exc}")
+            unplayable(f"Failed to load MIDI file.\n{exc}")
+            return
+        if not song.events:
+            unplayable("This MIDI file has no notes to play.")
             return
         synth: tinysoundfont.Synth|None = self.__synth
         handle: int = 0
@@ -356,14 +438,14 @@ class PlaybackEngine:
         tick_events: list[tuple[int, mido.Message]] = []
         natural_end: bool = True
         try:
-            self.__callbacks.on_duration(calculate_duration(player))
-            events: list[NoteEvent] = build_note_events(player)
+            self.__callbacks.on_duration(song.duration)
+            events: list[NoteEvent] = song.events
             if self.__transpose:
-                events = [replace(event, note=transposed(event.note, self.__transpose))
+                events = [replace(event, note=self.__shifted(event.channel, event.note))
                           for event in events]
             self.__callbacks.on_notes(events)
-            self.__callbacks.on_tracks(summarize_tracks(player, events))
-            messages: list[PlaybackMessage] = build_playback_messages(player)
+            self.__callbacks.on_tracks(song.tracks)
+            messages: list[PlaybackMessage] = song.messages
             current_song_time: float = .0
             skipping: bool = self.__start_offset > 0.0
             # Offset by start_offset so elapsed_seconds() already reads the

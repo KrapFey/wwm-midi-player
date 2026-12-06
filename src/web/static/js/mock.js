@@ -73,7 +73,10 @@ export async function createMockApi(onEvent) {
     get_piano_layout: async () => snapshot.layout,
     add_files: async () => snapshotState(),
     clear_playlist: async () => ({ ...snapshotState(), files: [], current: -1, now_playing: -1 }),
-    load_playlist: async () => snapshotState(),
+    import_playlist: async () => snapshotState(),
+    switch_playlist: async () => snapshotState(),
+    check_for_update: async () => snapshotState().update,
+    install_update: async () => snapshotState().update,
     save_playlist: async () => true,
     remove_file: async (index) => {
       state.files.splice(index, 1);

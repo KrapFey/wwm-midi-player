@@ -68,6 +68,18 @@ def test_find_max_end_tick_takes_the_longest_track() -> None:
     assert find_max_end_tick(midi) == 960
 
 
+def test_find_max_end_tick_ignores_silent_padding_after_the_last_note() -> None:
+    midi = mido.MidiFile()
+    midi.tracks.append(
+        _track(
+            mido.Message("note_on", note=60, velocity=64, time=0),
+            mido.Message("note_off", note=60, velocity=0, time=480),
+            mido.MetaMessage("end_of_track", time=48_000),  # a minute of nothing
+        ),
+    )
+    assert find_max_end_tick(midi) == 480
+
+
 def test_ticks_to_seconds_constant_tempo() -> None:
     midi = mido.MidiFile(ticks_per_beat=480)
     tempo_map = [(0, 500_000)]

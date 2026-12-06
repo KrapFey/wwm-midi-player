@@ -57,6 +57,12 @@ class PreviewShell:
     def show_main_window(self) -> None:
         """Unused in the preview."""
 
+    def open_url(self, url: str) -> None:
+        """Unused in the preview."""
+
+    def run_installer_and_quit(self, installer: Path) -> None:
+        """Unused in the preview."""
+
 
 def build_snapshot() -> dict:
     """Build the mock backend's data from a real Api, with demo content filled in.
@@ -65,7 +71,8 @@ def build_snapshot() -> dict:
         {"state", "layout", "notes", "clock"} for js/mock.js.
     """
     settings: Path = Path(tempfile.mkdtemp()) / "settings.json"
-    api: Api = Api(lambda *_: None, PreviewShell(), settings_path=settings)
+    api: Api = Api(lambda *_: None, PreviewShell(), settings_path=settings,
+                   playlists_dir=settings.parent / "playlists")
     api.add_files()
     state: dict = api.get_state()
     state.update(current=1, now_playing=1, playing=True, duration=245.0, is_audio=True,

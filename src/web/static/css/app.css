@@ -437,6 +437,8 @@ select {
   outline: none;
 }
 select:hover, select:focus { border-color: var(--accent-1); }
+.playlist-select { width: 100%; }
+.update-controls { display: flex; align-items: center; gap: var(--spacing-sm); }
 
 .toast {
   position: fixed;

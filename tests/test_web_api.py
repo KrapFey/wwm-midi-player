@@ -59,6 +59,12 @@ class FakeShell:
     def show_main_window(self) -> None:
         self.main_shown += 1
 
+    def open_url(self, url: str) -> None:
+        self.opened_url = url
+
+    def run_installer_and_quit(self, installer: Path) -> None:
+        self.installer = installer.read_bytes()
+
 
 class FakeKeyManager:
     DEFAULTS = {"low": {"1": "Z", "#1": "Shift+Z", "2": "X"},
@@ -110,7 +116,8 @@ def harness(tmp_path: Path):
     keys = FakeKeyManager()
     api = Api(emit=lambda name, payload: events.append((name, payload)), shell=shell,
               settings_path=settings, soundfont=tmp_path / "unused.sf2",
-              synth_factory=lambda _path: synth, key_manager=lambda: keys)
+              synth_factory=lambda _path: synth, key_manager=lambda: keys,
+              playlists_dir=tmp_path / "playlists")
     api.shell = shell  # test-only handle
     yield api, events, shell.picked, synth, tmp_path
     api.close()
@@ -126,7 +133,8 @@ def test_restores_saved_settings_and_drops_missing_files(tmp_path: Path) -> None
     save_settings(AppSettings(volume=42, is_audio_mode=True, skin="cyberpunk", theme="light",
                               playlist=[existing, str(tmp_path / "gone.mid")], current_index=0),
                   settings)
-    state = Api(lambda *_: None, FakeShell(), settings_path=settings).get_state()
+    state = Api(lambda *_: None, FakeShell(), settings_path=settings,
+                playlists_dir=tmp_path / "lib1").get_state()
     assert (state["volume"], state["is_audio"], state["skin"], state["theme"]) == \
         (42, True, "cyberpunk", "light")
     assert [f["path"] for f in state["files"]] == [existing]
@@ -136,7 +144,8 @@ def test_restores_saved_settings_and_drops_missing_files(tmp_path: Path) -> None
 def test_unknown_saved_skin_and_theme_fall_back(tmp_path: Path) -> None:
     settings = tmp_path / "settings.json"
     save_settings(AppSettings(skin="nope", theme="neon"), settings)
-    state = Api(lambda *_: None, FakeShell(), settings_path=settings).get_state()
+    state = Api(lambda *_: None, FakeShell(), settings_path=settings,
+                playlists_dir=tmp_path / "lib2").get_state()
     assert (state["skin"], state["theme"]) == ("default", "dark")
 
 
@@ -291,12 +300,42 @@ def test_save_and_load_playlist_skips_missing_files(harness) -> None:
     api.add_files()
     api.shell.playlist_to_save = str(tmp_path / "list.m3u")
     assert api.save_playlist()
+    _wait_for(lambda: _names(events).count("details") >= 2)  # analysis done reading the files
     Path(picked[1]).unlink()
     api.clear_playlist()
     api.shell.playlist_to_open = str(tmp_path / "list.m3u")
-    state = api.load_playlist()
+    state = api.import_playlist()
     assert [f["path"] for f in state["files"]] == [picked[0]]
     assert "status" in _names(events)
+
+
+def test_playlist_library_autosaves_imports_and_switches(harness) -> None:
+    from utils.playlist import read_m3u
+    api, _, picked, _, tmp_path = harness
+    library = tmp_path / "playlists"
+    first = api.get_state()["playlist"]
+    assert api.get_state()["playlists"] == [first]
+    a, b = _song(tmp_path / "a.mid", [[60]]), _song(tmp_path / "b.mid", [[60]])
+    api.add_paths([a, b])
+    assert read_m3u(library / f"{first}.m3u") == [a, b]  # saved on every change
+    api.move_file(0, 1)
+    api.remove_file(0)
+    assert read_m3u(library / f"{first}.m3u") == [a]
+    outside = tmp_path / "Party Mix.m3u"
+    outside.write_text(f"{b}\n", encoding="utf-8")
+    api.shell.playlist_to_open = str(outside)
+    assert api.import_playlist()["playlist"] == "Party Mix"
+    state = api.import_playlist()  # same file again: a copy, never an overwrite
+    assert state["playlist"] == "Party Mix 2"
+    assert state["playlists"] == [first, "Party Mix", "Party Mix 2"]
+    assert [f["path"] for f in state["files"]] == [b]
+    state = api.switch_playlist(first)
+    assert (state["playlist"], [f["path"] for f in state["files"]]) == (first, [a])
+    assert api.switch_playlist("nope")["playlist"] == first
+    api.close()
+    reopened = Api(lambda *_: None, FakeShell(), settings_path=tmp_path / "settings.json",
+                   playlists_dir=library)
+    assert reopened.get_state()["playlist"] == first
 
 
 def test_transpose_is_clamped_remembered_and_saved(harness) -> None:
@@ -344,6 +383,153 @@ def test_reveal_and_mini_player_go_through_shell(harness) -> None:
     api.toggle_mini_player()
     api.show_main_window()
     assert (api.shell.mini_open, api.shell.main_shown) == (False, 1)
+
+
+def test_restore_keeps_the_same_song_selected_when_an_earlier_file_is_gone(
+        tmp_path: Path) -> None:
+    gone, a, b = str(tmp_path / "gone.mid"), _song(tmp_path / "a.mid", [[60]]), \
+        _song(tmp_path / "b.mid", [[60]])
+    settings = tmp_path / "settings.json"
+    save_settings(AppSettings(playlist=[gone, a, b], current_index=2), settings)
+    state = Api(lambda *_: None, FakeShell(), settings_path=settings,
+                playlists_dir=tmp_path / "lib3").get_state()
+    assert state["files"][state["current"]]["path"] == b
+    save_settings(AppSettings(playlist=[a, gone, b], current_index=1), settings)
+    state = Api(lambda *_: None, FakeShell(), settings_path=settings,
+                playlists_dir=tmp_path / "lib4").get_state()
+    assert state["files"][state["current"]]["path"] == b  # selected one gone: the next
+
+
+def test_close_still_stops_playback_when_settings_cannot_be_saved(tmp_path: Path) -> None:
+    synth = FakeSynth()
+    blocker = tmp_path / "file"
+    blocker.write_text("x")
+    api = Api(lambda *_: None, FakeShell(), settings_path=blocker / "settings.json",
+              synth_factory=lambda _p: synth, playlists_dir=tmp_path / "lib")
+    api.add_paths([_song(tmp_path / "a.mid", [[60] * 40])])
+    api.set_audio_mode(True)
+    api.play_index(0)
+    with pytest.raises(OSError):
+        api.close()
+    assert synth.stopped
+    assert not api.get_state()["playing"]
+
+
+def test_unplayable_song_is_skipped(harness) -> None:
+    api, events, picked, synth, tmp_path = harness
+    broken = tmp_path / "broken.mid"
+    broken.write_bytes(b"not a midi file")
+    picked.extend([str(broken), _song(tmp_path / "b.mid", [[72]])])
+    api.add_files()
+    api.play_index(0)
+    _wait_for(lambda: synth.notes == [72])
+    assert "error" in _names(events)
+
+
+def test_only_unplayable_songs_with_repeat_stop_instead_of_looping(harness) -> None:
+    api, events, picked, _, tmp_path = harness
+    empty = mido.MidiFile()
+    empty.tracks.append(mido.MidiTrack())
+    empty.save(tmp_path / "empty.mid")
+    broken = tmp_path / "broken.mid"
+    broken.write_bytes(b"x")
+    picked.extend([str(tmp_path / "empty.mid"), str(broken)])
+    api.add_files()
+    api.set_repeat(enabled=True)
+    api.play_index(0)
+    _wait_for(lambda: _names(events).count("error") >= 2 and not api.get_state()["playing"])
+    time.sleep(0.3)
+    assert _names(events).count("error") == 2  # each tried once, then it stops
+
+
+def test_previous_wraps_to_the_last_song_only_with_repeat(harness) -> None:
+    api, _, picked, _, tmp_path = harness
+    picked.extend([_song(tmp_path / f"{n}.mid", [[60] * 40]) for n in "ab"])
+    api.add_files()
+    api.previous_track()
+    assert not api.get_state()["playing"]
+    api.set_repeat(enabled=True)
+    api.previous_track()
+    assert api.get_state()["now_playing"] == 1
+
+
+def test_solo_ignores_a_track_the_song_does_not_have(harness) -> None:
+    api, events, picked, _, tmp_path = harness
+    picked.append(_song(tmp_path / "a.mid", [[60] * 20, [72] * 20]))
+    api.add_files()
+    api.play_index(0)
+    _wait_for(lambda: "tracks" in _names(events))
+    assert api.solo_track(7, soloed=True) == {"muted": [], "soloed": None}
+
+
+def test_switching_mode_mid_song_switches_the_playing_song(harness, monkeypatch) -> None:
+    import utils.playback_engine as engine_module
+    pressed: list[list[int]] = []
+
+    class Keys:
+        def play_chord(self, _handle: int, notes: list[int]) -> None:
+            pressed.append(notes)
+
+    monkeypatch.setattr(engine_module, "KeyManager", Keys)
+    monkeypatch.setattr(engine_module.win32gui, "FindWindow", lambda _cls, _title: 1)
+    api, _, picked, synth, tmp_path = harness
+    picked.append(_song(tmp_path / "a.mid", [list(range(40, 80))]))
+    api.add_files()
+    api.play_index(0)  # harness starts in Audio mode
+    _wait_for(lambda: len(synth.notes) >= 2)
+    api.set_audio_mode(False)
+    _wait_for(lambda: len(pressed) >= 2)
+    heard = len(synth.notes)
+    time.sleep(0.2)
+    assert len(synth.notes) == heard  # the synth went quiet: it's WWM now
+    assert api.get_state()["playing"]
+
+
+def test_import_playlist_reports_an_unreadable_file(harness) -> None:
+    api, events, _, _, tmp_path = harness
+    api.shell.playlist_to_open = str(tmp_path)  # a folder: can't be read as a file
+    api.import_playlist()
+    assert "status" in _names(events)
+
+
+def test_update_check_and_install(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from test_updater import PAYLOAD, fake_github
+
+    import web.api
+    events: list[tuple[str, object]] = []
+    shell = FakeShell()
+
+    def make_api() -> Api:
+        return Api(lambda name, payload: events.append((name, payload)), shell,
+                   settings_path=tmp_path / "s.json", playlists_dir=tmp_path / "lib",
+                   release_opener=fake_github())
+
+    from_source = make_api()  # can't replace itself: sends you to the release page
+    assert from_source.check_for_update(quiet=True)["available"]
+    assert any("9.0.0" in p["message"] for n, p in events if n == "status")
+    from_source.install_update()
+    assert shell.opened_url == "https://github.com/x"
+    monkeypatch.setattr(web.api, "can_self_install", lambda: True)
+    installed = make_api()
+    installed.check_for_update()
+    installed.install_update()
+    _wait_for(lambda: getattr(shell, "installer", None) is not None)
+    assert shell.installer == PAYLOAD  # verified download handed to the installer step
+    assert installed.get_state()["update"]["busy"] == "installing"
+
+
+def test_update_check_offline_is_silent_when_quiet(tmp_path: Path) -> None:
+    events: list[tuple[str, object]] = []
+
+    def offline(*_args, **_kwargs):
+        raise OSError("no network")
+
+    api = Api(lambda name, payload: events.append((name, payload)), FakeShell(),
+              settings_path=tmp_path / "s.json", playlists_dir=tmp_path / "lib",
+              release_opener=offline)
+    assert api.check_for_update(quiet=True)["error"] == ""
+    assert "status" not in _names(events)
+    assert "no network" in api.check_for_update()["error"]
 
 
 def test_seek_while_paused_stays_paused_at_the_new_position(harness) -> None:

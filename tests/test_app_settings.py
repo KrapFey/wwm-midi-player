@@ -51,6 +51,26 @@ def test_save_overwrites_existing_file(tmp_path: Path) -> None:
     assert load_settings(path).volume == 99
 
 
+def test_malformed_values_fall_back_per_field_instead_of_crashing(tmp_path: Path) -> None:
+    path = tmp_path / "settings.json"
+    path.write_text("[1, 2]", encoding="utf-8")
+    assert load_settings(path) == AppSettings()
+    path.write_text('{"volume": "loud", "current_index": "1", "is_audio_mode": 1,'
+                    ' "playlist": ["a.mid", 7], "skin": null, "theme": "light"}', encoding="utf-8")
+    settings = load_settings(path)
+    assert (settings.volume, settings.current_index, settings.is_audio_mode) == (100, -1, False)
+    assert (settings.playlist, settings.skin, settings.theme) == (["a.mid"], "default", "light")
+    path.write_text('{"volume": 900}', encoding="utf-8")
+    assert load_settings(path).volume == 127
+
+
+def test_save_creates_a_missing_folder_and_leaves_no_temp_file(tmp_path: Path) -> None:
+    path = tmp_path / "new" / "settings.json"
+    save_settings(AppSettings(volume=5), path)
+    assert load_settings(path).volume == 5
+    assert [p.name for p in path.parent.iterdir()] == ["settings.json"]
+
+
 def test_transpose_round_trips_and_drops_malformed_entries(tmp_path: Path) -> None:
     path = tmp_path / "settings.json"
     save_settings(AppSettings(transpose={"a.mid": -5, "b.mid": 12}), path)

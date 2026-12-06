@@ -82,25 +82,26 @@ class TickClock:
 
 
 def find_max_end_tick(midi: mido.MidiFile) -> int:
-    """Find max end tick value.
+    """Find the tick where the last note event happens.
+
+    Measured at the last note event itself, not the track's end: many files
+    pad tracks with silence after the music, and playback (which stops after
+    the last note) would otherwise end well before the shown duration.
 
     Args:
         midi: The parsed MIDI file to scan.
 
     Returns:
-        The absolute tick of the last note event across all tracks that
-        contain at least one note, or 0 if no track has any notes.
+        The absolute tick of the last note event across all tracks, or 0 if
+        no track has any notes.
     """
     max_end_tick: int = 0
     for track in midi.tracks:
         abs_ticks: int = 0
-        has_notes: bool = False
         for msg in track:
             abs_ticks += msg.time
             if msg.type in ("note_on", "note_off"):
-                has_notes = True
-        if has_notes:
-            max_end_tick = max(max_end_tick, abs_ticks)
+                max_end_tick = max(max_end_tick, abs_ticks)
     return max_end_tick
 
 

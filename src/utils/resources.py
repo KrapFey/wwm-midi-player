@@ -1,28 +1,37 @@
 """Shared helpers: bundled resource path resolution and a Singleton metaclass."""
 
+import sys
 from collections.abc import Callable
 from pathlib import Path
 
+# The folder resource paths are relative to: next to the .exe in a PyInstaller
+# build, else the repository root (this file is src/utils/resources.py).
+# Never the working directory - a shortcut or terminal can launch the app
+# from anywhere, which made the SoundFont and settings unreachable.
+APP_ROOT: Path = (Path(sys.executable).parent if getattr(sys, "frozen", False)
+                  else Path(__file__).resolve().parents[2])
 
-def resource_path(path: str) -> Path:
+
+def resource_path(path: str, root: Path=APP_ROOT) -> Path:
     """Resolve a bundled resource path for both source and PyInstaller onedir builds.
 
     PyInstaller's onedir build collects data files under an ``_internal`` directory
-    next to the executable, while running from source resolves paths relative to the
-    working directory. Callers pass a path as it exists in the source tree (e.g.
-    ``"src/input/logo.ico"``); if that path doesn't exist and an ``_internal``
-    directory is present, the ``_internal``-prefixed location is returned instead.
+    next to the executable. Callers pass a path as it exists in the source tree (e.g.
+    ``"src/input/logo.ico"``); if that path doesn't exist under root and an
+    ``_internal`` directory is present, the ``_internal``-prefixed location is
+    returned instead.
 
     Args:
         path: Resource path as it exists in the source tree.
+        root: The folder paths are relative to (the app's own folder).
 
     Returns:
         The resolved path, adjusted for a PyInstaller onedir build if needed.
     """
-    resolved: Path = Path(path)
-    if resolved.exists() or not Path("_internal").is_dir():
+    resolved: Path = root / path
+    if resolved.exists() or not (root / "_internal").is_dir():
         return resolved
-    return Path("_internal") / resolved
+    return root / "_internal" / path
 
 class Singleton(type):
     """Singleton implementation."""

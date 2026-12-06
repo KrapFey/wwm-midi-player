@@ -19,6 +19,7 @@ fresh objects and emit.
 import queue
 import re
 import threading
+import urllib.request
 from collections.abc import Callable
 from dataclasses import asdict
 from pathlib import Path
@@ -34,11 +35,13 @@ from utils.playlist import (
     expand_midi_paths,
     index_after_move,
     index_after_removal,
+    list_playlists,
     next_track_index,
     read_m3u,
+    unique_playlist_name,
     write_m3u,
 )
-from utils.resources import resource_path
+from utils.resources import APP_ROOT, resource_path
 from utils.skins import DEFAULT_SKIN, SKINS, VARIANTS
 from utils.song_analysis import (
     MAX_TRANSPOSE,
@@ -48,12 +51,24 @@ from utils.song_analysis import (
     playable_fraction,
 )
 from utils.track_info import TrackInfo, parse_track_info
+from utils.updater import (
+    APP_VERSION,
+    Opener,
+    Release,
+    can_self_install,
+    download_installer,
+    fetch_latest_release,
+    is_newer,
+)
 from utils.wwm_macro import NOTE_MAX, NOTE_MIN, KeyManager
 
 Emit = Callable[[str, object], None]
 SynthFactory = Callable[[Path], tinysoundfont.Synth]
 # A key the game's keybinding UI accepts for a note: a single letter or digit.
 BINDABLE_KEY: re.Pattern[str] = re.compile(r"^[A-Z0-9]$")
+# The playlist library lives next to the app (beside the .exe when installed).
+PLAYLISTS_DIR: Path = APP_ROOT / "playlists"
+DEFAULT_PLAYLIST: str = "My Playlist"
 
 
 class Shell(Protocol):
@@ -80,6 +95,12 @@ class Shell(Protocol):
     def show_main_window(self) -> None:
         """Restore and raise the main window."""
 
+    def open_url(self, url: str) -> None:
+        """Open a web page in the user's browser."""
+
+    def run_installer_and_quit(self, installer: Path) -> None:
+        """Start a downloaded installer, then close the app so it can replace the files."""
+
 
 class Api:
     """Player backend exposed to the web UI."""
@@ -88,13 +109,17 @@ class Api:
                        settings_path: Path=SETTINGS_PATH,
                        soundfont: Path|None=None,
                        synth_factory: SynthFactory=create_synth,
-                       key_manager: Callable[[], KeyManager]=KeyManager) -> None:
+                       key_manager: Callable[[], KeyManager]=KeyManager,
+                       playlists_dir: Path=PLAYLISTS_DIR,
+                       release_opener: Opener=urllib.request.urlopen) -> None:
         """Initialize the backend and restore saved settings.
 
         Args:
             emit: Pushes an (event name, JSON-serializable payload) to the page(s).
             shell: Dialogs, Explorer, and the mini player window.
             settings_path: Where settings are loaded from and saved to.
+            playlists_dir: The app's playlist library (one .m3u per playlist).
+            release_opener: urlopen-compatible callable for GitHub update checks.
             soundfont: The SoundFont for Audio mode; defaults to the bundled one.
             synth_factory: Creates the shared synth on first Audio-mode play.
             key_manager: Returns the (singleton) WWM keybinding manager.
@@ -120,16 +145,40 @@ class Api:
         self.__analyses: dict[str, SongAnalysis|None] = {}
         self.__analysis_queue: queue.Queue[str] = queue.Queue()
         self.__analysis_thread: threading.Thread|None = None
+        # WWM-range fractions by (path, transpose): get_state() needs one per
+        # song, and recounting every note of a big playlist each time is slow.
+        self.__in_range: dict[tuple[str, int], float] = {}
+        # Unplayable songs skipped in a row; reaching one again means every
+        # remaining song failed, so playback stops instead of looping.
+        self.__failed: set[str] = set()
+        self.__release_opener: Opener = release_opener
+        self.__release: Release|None = None
+        self.__update: dict = {"current": APP_VERSION, "latest": None, "available": False,
+                               "can_install": can_self_install(), "busy": "", "progress": 0.0,
+                               "error": ""}
         settings: AppSettings = load_settings(settings_path)
         self.__volume: int = settings.volume
         self.__is_audio: bool = settings.is_audio_mode
         self.__skin: str = settings.skin if settings.skin in SKINS else DEFAULT_SKIN
         self.__theme: str = settings.theme if settings.theme in VARIANTS else "dark"
         self.__transpose: dict[str, int] = dict(settings.transpose)
-        self.__files: list[str] = [f for f in settings.playlist if Path(f).exists()]
-        self.__current: int = (settings.current_index
-                               if 0 <= settings.current_index < len(self.__files)
-                               else (0 if self.__files else -1))
+        # The playlist library: one .m3u per playlist, the open one saved on
+        # every change. A first run seeds it with the playlist settings kept.
+        self.__playlists_dir: Path = playlists_dir
+        playlists_dir.mkdir(parents=True, exist_ok=True)
+        if not list_playlists(playlists_dir):
+            write_m3u(playlists_dir / f"{DEFAULT_PLAYLIST}.m3u", settings.playlist)
+        names: list[str] = list_playlists(playlists_dir)
+        self.__playlist: str = (settings.active_playlist if settings.active_playlist in names
+                                else names[0])
+        saved: list[str] = self.__read_playlist(self.__playlist)
+        self.__files: list[str] = [f for f in saved if Path(f).exists()]
+        # The saved index counts files that may be gone now; count only the
+        # survivors before it, so the same song (or, if it's gone, the next
+        # one) stays selected.
+        survivors_before: int = sum(1 for f in saved[:max(0, settings.current_index)]
+                                    if Path(f).exists())
+        self.__current: int = min(survivors_before, len(self.__files) - 1)
         self.__queue_analysis(self.__files)
 
     # --- Queries -----------------------------------------------------------
@@ -143,6 +192,8 @@ class Api:
         with self.__lock:
             return {
                 "files": [self.__file_entry(path) for path in self.__files],
+                "playlists": list_playlists(self.__playlists_dir),
+                "playlist": self.__playlist,
                 "current": self.__current,
                 "now_playing": self.__now_playing,
                 "playing": self.__is_playing(),
@@ -161,6 +212,7 @@ class Api:
                 "wwm_range": [NOTE_MIN, NOTE_MAX],
                 "max_transpose": MAX_TRANSPOSE,
                 "mini_open": self.__shell.mini_player_open(),
+                "update": dict(self.__update),
             }
 
     def get_clock(self) -> dict:
@@ -216,6 +268,8 @@ class Api:
             if self.__current == -1 and self.__files:
                 self.__current = 0
             self.__queue_analysis(found)
+            if found:
+                self.__save_playlist()
             state: dict = self.get_state()
         if found:
             self.__emit("state", state)
@@ -245,6 +299,7 @@ class Api:
                 self.__current = min(index, len(self.__files) - 1)
             else:
                 self.__current = index_after_removal(self.__current, index)
+            self.__save_playlist()
             return self.get_state()
 
     def move_file(self, source: int, target: int) -> dict:
@@ -264,6 +319,7 @@ class Api:
             self.__files.insert(target, self.__files.pop(source))
             self.__current = index_after_move(self.__current, source, target)
             self.__now_playing = index_after_move(self.__now_playing, source, target)
+            self.__save_playlist()
             return self.get_state()
 
     def reveal_file(self, index: int) -> None:
@@ -289,6 +345,7 @@ class Api:
             self.__now_playing = -1
             self.__reset_song_state()
             self.__emit_clock()
+            self.__save_playlist()
             return self.get_state()
 
     def save_playlist(self) -> bool:
@@ -304,11 +361,12 @@ class Api:
             write_m3u(Path(path), self.__files)
         return True
 
-    def load_playlist(self) -> dict:
-        """Ask for an .m3u playlist and replace the current playlist with it.
+    def import_playlist(self) -> dict:
+        """Ask for an .m3u file, copy it into the playlist library as a new playlist, and open it.
 
-        Stops playback. Entries whose files no longer exist are skipped, with
-        a status message saying how many.
+        The new playlist is named after the file (made unique, so nothing is
+        overwritten). Entries whose files no longer exist are skipped, with a
+        status message saying how many.
 
         Returns:
             The updated state.
@@ -316,19 +374,35 @@ class Api:
         path: str|None = self.__shell.pick_playlist_to_open()
         if not path:
             return self.get_state()
-        entries: list[str] = read_m3u(Path(path))
+        try:
+            entries: list[str] = read_m3u(Path(path))
+        except OSError as exc:
+            # "status", not "error": the page treats "error" as playback stopping.
+            self.__emit("status", {"message": f"Couldn't open the playlist.\n{exc}"})
+            return self.get_state()
         files: list[str] = [entry for entry in entries if Path(entry).exists()]
         with self.__lock:
-            self.__stop_engine()
-            self.__files = files
-            self.__current = 0 if files else -1
-            self.__now_playing = -1
-            self.__reset_song_state()
-            self.__emit_clock()
-            self.__queue_analysis(files)
+            name: str = unique_playlist_name(self.__playlists_dir, Path(path).stem)
+            write_m3u(self.__playlists_dir / f"{name}.m3u", files)
+            self.__open_playlist(name)
+            message: str = f'Imported "{name}".'
             if len(files) < len(entries):
-                self.__emit("status", {"message": f"Skipped {len(entries) - len(files)} "
-                                                  "missing file(s) from the playlist."})
+                message += f" Skipped {len(entries) - len(files)} missing file(s)."
+            self.__emit("status", {"message": message})
+            return self.get_state()
+
+    def switch_playlist(self, name: str) -> dict:
+        """Open another playlist from the library (stops playback).
+
+        Args:
+            name: A playlist name from the state's "playlists".
+
+        Returns:
+            The updated state.
+        """
+        with self.__lock:
+            if name != self.__playlist and name in list_playlists(self.__playlists_dir):
+                self.__open_playlist(name)
             return self.get_state()
 
     # --- Transport ---------------------------------------------------------
@@ -365,11 +439,18 @@ class Api:
                 self.__start()
 
     def previous_track(self) -> None:
-        """Go back to the previous song, if any."""
+        """Go back to the previous song; from the first, wrap to the last if repeat is on."""
         with self.__lock:
-            if self.__files and self.__current > 0:
-                self.__change_song(self.__current - 1)
-                self.__start()
+            if not self.__files:
+                return
+            if self.__current > 0:
+                index: int = self.__current - 1
+            elif self.__repeat:
+                index = len(self.__files) - 1
+            else:
+                return
+            self.__change_song(index)
+            self.__start()
 
     def seek(self, seconds: float) -> None:
         """Restart the selected song at the given position, keeping mute/solo and pause.
@@ -442,13 +523,19 @@ class Api:
                 self.__engine.set_volume(self.__volume)
 
     def set_audio_mode(self, is_audio: bool) -> None:
-        """Choose Audio (True) or WWM (False) mode; applies from the next play.
+        """Choose Audio (True) or WWM (False) mode, switching the playing song over too.
+
+        A playing song restarts in the new mode at the same position (keeping
+        a pause), so the mode shown is always the mode in use.
 
         Args:
             is_audio: True for Audio mode, False for WWM mode.
         """
         with self.__lock:
+            changed: bool = self.__is_audio != bool(is_audio)
             self.__is_audio = bool(is_audio)
+            if changed and self.__is_playing() and self.__now_playing == self.__current:
+                self.__restart_at(self.__engine.elapsed_seconds())
             self.__emit("state", self.get_state())
 
     def set_shuffle(self, enabled: bool) -> None:
@@ -506,6 +593,93 @@ class Api:
             self.__shell.toggle_mini_player()
         self.__shell.show_main_window()
         self.__emit("state", self.get_state())
+
+    # --- Updates -----------------------------------------------------------
+
+    def check_for_update(self, quiet: bool=False) -> dict:
+        """Ask GitHub whether a newer release exists.
+
+        Runs on the caller's thread (a pywebview worker, or the startup check's
+        own thread) - it never takes the player lock, so playback isn't held up.
+
+        Args:
+            quiet: The automatic startup check: say nothing unless an update
+                is found (no toast for "up to date" or for being offline).
+
+        Returns:
+            The update status (also pushed as an "update" event).
+        """
+        if self.__update["busy"]:
+            return dict(self.__update)
+        self.__set_update(busy="checking", error="")
+        try:
+            release: Release = fetch_latest_release(self.__release_opener)
+        except (OSError, ValueError) as exc:
+            self.__set_update(busy="", error="" if quiet else f"Couldn't check for updates: {exc}")
+            return dict(self.__update)
+        self.__release = release
+        available: bool = is_newer(release.version)
+        self.__set_update(busy="", latest=release.version, available=available)
+        if available:
+            self.__emit("status", {"message": f"Version {release.version} is available - "
+                                              "Settings > Updates to install it."})
+        elif not quiet:
+            self.__emit("status", {"message": f"You have the latest version ({APP_VERSION})."})
+        return dict(self.__update)
+
+    def install_update(self) -> dict:
+        """Download the newer release's installer, verify it, run it, and close the app.
+
+        Runs from source can't replace themselves, so there it opens the
+        release page instead. The download happens in the background with
+        "update" progress events; the installer starts only once the whole
+        file has been verified.
+
+        Returns:
+            The update status.
+        """
+        release: Release|None = self.__release
+        if release is None or not self.__update["available"] or self.__update["busy"]:
+            return dict(self.__update)
+        if not self.__update["can_install"] or not release.installer_url:
+            self.__shell.open_url(release.page)
+            return dict(self.__update)
+        self.__set_update(busy="downloading", progress=0.0, error="")
+        threading.Thread(target=self.__download_and_install, args=(release,),
+                         name="update-download", daemon=True).start()
+        return dict(self.__update)
+
+    def __download_and_install(self, release: Release) -> None:
+        """Download, verify, and launch the installer (on its own thread).
+
+        Args:
+            release: The release to install.
+        """
+        last: list[int] = [-1]
+
+        def progress(fraction: float) -> None:
+            percent: int = int(fraction * 100)
+            if percent != last[0]:  # one event per percent, not per chunk
+                last[0] = percent
+                self.__set_update(progress=fraction)
+
+        try:
+            installer: Path = download_installer(release, progress, self.__release_opener)
+        except (OSError, ValueError) as exc:
+            self.__set_update(busy="", error=f"Update failed: {exc}")
+            self.__emit("status", {"message": f"Update failed.\n{exc}"})
+            return
+        self.__set_update(busy="installing", progress=1.0)
+        self.__shell.run_installer_and_quit(installer)
+
+    def __set_update(self, **changes: object) -> None:
+        """Change the update status and push it to the page(s).
+
+        Args:
+            **changes: The status fields to change.
+        """
+        self.__update = {**self.__update, **changes}
+        self.__emit("update", dict(self.__update))
 
     # --- Keybindings -------------------------------------------------------
 
@@ -593,6 +767,10 @@ class Api:
         """
         with self.__lock:
             loaded: set[int] = {summary.index for summary in self.__tracks}
+            if soloed and track not in loaded:
+                # e.g. a click on the previous song's track list while the
+                # next song loads: soloing it would mute every real track.
+                return {"muted": sorted(self.__muted), "soloed": self.__soloed}
             self.__soloed = track if soloed else None
             self.__muted = (loaded - {track}) if soloed else set()
             return self.__apply_mute()
@@ -602,19 +780,22 @@ class Api:
     def close(self) -> None:
         """Persist settings and stop playback and audio; call on window close."""
         with self.__lock:
-            save_settings(AppSettings(
-                volume=self.__volume,
-                is_audio_mode=self.__is_audio,
-                playlist=list(self.__files),
-                current_index=self.__current,
-                theme=self.__theme,
-                skin=self.__skin,
-                transpose=dict(self.__transpose),
-            ), self.__settings_path)
-            self.__stop_engine()
-            if self.__synth is not None:
-                self.__synth.stop()
-                self.__synth = None
+            try:
+                save_settings(AppSettings(
+                    volume=self.__volume,
+                    is_audio_mode=self.__is_audio,
+                    playlist=list(self.__files),
+                    current_index=self.__current,
+                    theme=self.__theme,
+                    skin=self.__skin,
+                    transpose=dict(self.__transpose),
+                    active_playlist=self.__playlist,
+                ), self.__settings_path)
+            finally:  # even if saving fails (e.g. no write access), stop the music
+                self.__stop_engine()
+                if self.__synth is not None:
+                    self.__synth.stop()
+                    self.__synth = None
 
     # --- Internals ---------------------------------------------------------
 
@@ -632,12 +813,53 @@ class Api:
         info: TrackInfo = parse_track_info(Path(path).name)
         shift: int = self.__transpose.get(path, 0)
         analysis: SongAnalysis|None = self.__analyses.get(path)
+        in_range: float|None = None
+        if analysis:
+            in_range = self.__in_range.get((path, shift))
+            if in_range is None:
+                in_range = self.__in_range[path, shift] = playable_fraction(analysis.pitches, shift)
         return {
             "path": path, "title": info.title, "artist": info.artist, "transpose": shift,
             "duration": analysis.duration if analysis else None,
             "tracks": analysis.track_count if analysis else None,
-            "in_range": playable_fraction(analysis.pitches, shift) if analysis else None,
+            "in_range": in_range,
         }
+
+    def __read_playlist(self, name: str) -> list[str]:
+        """Return a library playlist's entries ([] if it can't be read).
+
+        Args:
+            name: The playlist's name.
+
+        Returns:
+            Its file paths, in order.
+        """
+        try:
+            return read_m3u(self.__playlists_dir / f"{name}.m3u")
+        except OSError:
+            return []
+
+    def __save_playlist(self) -> None:
+        """Auto-save the open playlist to its .m3u in the library."""
+        try:
+            write_m3u(self.__playlists_dir / f"{self.__playlist}.m3u", self.__files)
+        except OSError as exc:
+            self.__emit("status", {"message": f"Couldn't save the playlist.\n{exc}"})
+
+    def __open_playlist(self, name: str) -> None:
+        """Stop playback and make the named library playlist the open one.
+
+        Args:
+            name: The playlist's name.
+        """
+        self.__stop_engine()
+        self.__playlist = name
+        self.__files = [f for f in self.__read_playlist(name) if Path(f).exists()]
+        self.__current = 0 if self.__files else -1
+        self.__now_playing = -1
+        self.__reset_song_state()
+        self.__emit_clock()
+        self.__queue_analysis(self.__files)
 
     def __queue_analysis(self, paths: list[str]) -> None:
         """Queue songs for background analysis, starting the worker on first use.
@@ -722,7 +944,7 @@ class Api:
         paused: bool = self.__is_playing() and self.__engine.paused
         self.__start(start_offset=position, paused=paused)
 
-    def __start(self, start_offset: float=0.0, paused: bool=False) -> None:
+    def __start(self, start_offset: float=0.0, paused: bool=False, skipping: bool=False) -> None:
         """(Re)start playback of the selected song at start_offset.
 
         Args:
@@ -730,7 +952,11 @@ class Api:
             paused: Create the engine already paused (it still loads the song
                 and reports duration/notes/tracks, but sounds nothing until
                 resumed).
+            skipping: This start skips past an unplayable song, so keep
+                counting the run of failures (any other start resets it).
         """
+        if not skipping:
+            self.__failed.clear()
         self.__stop_engine()
         synth: tinysoundfont.Synth|None = None
         if self.__is_audio:
@@ -804,6 +1030,13 @@ class Api:
             self.__emit("error", {"message": message})
             self.__emit("clock", {"position": 0.0, "playing": False})
 
+        def on_unplayable(message: str) -> None:
+            if not current():
+                return
+            on_error(message)
+            threading.Thread(target=self.__skip_unplayable, args=(holder[0],),
+                             daemon=True).start()
+
         def on_ended() -> None:
             # Auto-advance on a fresh thread: next_track() stops/joins the
             # current playback thread, which is the one running this callback.
@@ -811,7 +1044,31 @@ class Api:
 
         return PlaybackCallbacks(on_duration=on_duration, on_notes=on_notes,
                                  on_tracks=on_tracks, on_error=on_error, on_ended=on_ended,
-                                 on_clock_started=on_clock_started)
+                                 on_clock_started=on_clock_started, on_unplayable=on_unplayable)
+
+    def __skip_unplayable(self, engine: PlaybackEngine) -> None:
+        """Move on past a song that can't be played, like any player does.
+
+        Stops instead when the next song already failed in this run (every
+        remaining song is unplayable - e.g. one empty file on repeat), so a
+        bad playlist can't spin through restarts forever.
+
+        Args:
+            engine: The engine that failed; nothing happens if the user has
+                started something else since.
+        """
+        with self.__lock:
+            if engine is not self.__engine:
+                return
+            self.__failed.add(self.__files[self.__current])
+            index: int|None = next_track_index(self.__current, len(self.__files),
+                                               shuffle=self.__shuffle, repeat=self.__repeat)
+            if index is None or self.__files[index] in self.__failed:
+                self.__stop_engine()
+                self.__emit("state", self.get_state())
+                return
+            self.__change_song(index)
+            self.__start(skipping=True)
 
     def __advance_after_end(self) -> None:
         """Advance after a song ends on its own, or go idle at the playlist's end."""

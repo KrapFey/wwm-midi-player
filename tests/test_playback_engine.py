@@ -131,6 +131,59 @@ def test_transpose_shifts_sounded_notes_and_reported_events(tmp_path: Path) -> N
     assert reported == [48, 50]
 
 
+def _single_track(path: Path, *messages: mido.Message) -> str:
+    midi = mido.MidiFile(ticks_per_beat=480)
+    midi.tracks.append(mido.MidiTrack(messages))
+    midi.save(path)
+    return str(path)
+
+
+def test_velocity_zero_note_on_releases_the_note(tmp_path: Path) -> None:
+    path = _single_track(tmp_path / "song.mid",
+                         mido.Message("note_on", note=60, velocity=90, time=0),
+                         mido.Message("note_on", note=60, velocity=0, time=STEP_TICKS))
+    synth = FakeSynth()
+    PlaybackEngine(path, synth, is_audio=True).run()
+    assert ("noteoff", 0, 60) in synth.calls
+
+
+def test_audio_transpose_leaves_drum_sounds_alone(tmp_path: Path) -> None:
+    path = _single_track(tmp_path / "song.mid",
+                         mido.Message("note_on", channel=9, note=38, velocity=90, time=0),
+                         mido.Message("note_on", channel=0, note=60, velocity=90, time=0),
+                         mido.Message("note_off", channel=9, note=38, time=STEP_TICKS),
+                         mido.Message("note_off", channel=0, note=60, time=0))
+    synth = FakeSynth()
+    reported: list[int] = []
+    callbacks = PlaybackCallbacks(on_notes=lambda notes: reported.extend(n.note for n in notes))
+    PlaybackEngine(path, synth, is_audio=True, callbacks=callbacks, transpose=5).run()
+    assert sorted(synth.notes_on()) == [38, 65]  # snare stays a snare
+    assert ("noteoff", 9, 38) in synth.calls
+    assert sorted(reported) == [38, 65]
+
+
+def test_file_without_notes_is_reported_unplayable_not_ended(tmp_path: Path) -> None:
+    path = _single_track(tmp_path / "empty.mid", mido.MetaMessage("track_name", name="x"))
+    unplayable: list[str] = []
+    callbacks, events = _events_recorder()
+    callbacks = PlaybackCallbacks(on_ended=callbacks.on_ended, on_unplayable=unplayable.append)
+    PlaybackEngine(path, FakeSynth(), is_audio=True, callbacks=callbacks).run()
+    assert unplayable and "no notes" in unplayable[0]
+    assert events == []
+
+
+def test_parsed_song_is_reused_until_the_file_changes(tmp_path: Path) -> None:
+    import os
+
+    from utils.playback_engine import parse_song
+    path = _write_midi(tmp_path / "song.mid", [[60]])
+    first = parse_song(path)
+    assert parse_song(path) is first  # a seek doesn't re-parse
+    _write_midi(tmp_path / "song.mid", [[60, 62]])
+    os.utime(path, ns=(1, 1))  # make sure the edit is visible even on coarse clocks
+    assert len(parse_song(path).events) == 2
+
+
 def _long_rest_midi(path: Path) -> str:
     """One note, a 3-second rest, then another note (default 120 BPM: 480 ticks = 0.5s)."""
     midi = mido.MidiFile(ticks_per_beat=480)

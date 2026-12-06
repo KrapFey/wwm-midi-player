@@ -19,10 +19,10 @@
           <button id="add-files" class="icon-button" title="Add MIDI files (Ctrl+O) - or drop files/folders anywhere">
             <svg viewBox="0 0 24 24"><path class="stroke" d="M12 5v14M5 12h14"/></svg>
           </button>
-          <button id="load-playlist" class="icon-button" title="Open playlist (.m3u)">
+          <button id="load-playlist" class="icon-button" title="Import a playlist (.m3u) as a new playlist">
             <svg viewBox="0 0 24 24"><path class="stroke" d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>
           </button>
-          <button id="save-playlist" class="icon-button" title="Save playlist (Ctrl+S)">
+          <button id="save-playlist" class="icon-button" title="Export playlist as .m3u (Ctrl+S)">
             <svg viewBox="0 0 24 24"><path class="stroke" d="M5 4h11l3 3v12a1 1 0 0 1-1 1H6a1 1 0 0 1-1-1zM8 4v5h7V4M8 20v-6h8v6"/></svg>
           </button>
           <button id="clear-playlist" class="icon-button" title="Clear playlist">
@@ -34,6 +34,7 @@
         </div>
       </header>
       <section id="songs-pane" class="pane">
+        <select id="playlist-select" class="playlist-select" title="Playlist - changes are saved automatically"></select>
         <label class="search">
           <svg viewBox="0 0 24 24"><circle class="stroke" cx="10.5" cy="10.5" r="6"/><path class="stroke" d="M15 15l5 5"/></svg>
           <input id="search" type="search" placeholder="Search songs...  ( / )" autocomplete="off">
@@ -137,6 +138,13 @@
     <div class="popover-row">
       <span>WWM keys</span>
       <button id="open-keys" class="pill-button">Configure&hellip;</button>
+    </div>
+    <div class="popover-row">
+      <span>Updates</span>
+      <span class="update-controls">
+        <span id="update-status" class="caption"></span>
+        <button id="update-button" class="pill-button">Check</button>
+      </span>
     </div>
     <div class="shortcuts">
       <b>Space</b> play/pause &middot; <b>&larr;/&rarr;</b> seek 5s &middot; <b>&uarr;/&darr;</b> volume &middot;
