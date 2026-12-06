@@ -492,6 +492,48 @@ def test_import_playlist_reports_an_unreadable_file(harness) -> None:
     assert "status" in _names(events)
 
 
+def test_notes_are_sent_once_per_song_and_restarts_send_only_shifts(harness) -> None:
+    api, events, picked, _, tmp_path = harness
+    picked.extend([_song(tmp_path / "a.mid", [[60] * 40]), _song(tmp_path / "b.mid", [[72] * 40])])
+    api.add_files()
+    api.play_index(0)
+    _wait_for(lambda: "tracks" in _names(events))
+    assert _names(events).count("notes") == 1
+    assert api.get_notes()["notes"][0][2] == 60  # as written, for a page that reloads
+    api.seek(0.5)
+    api.set_audio_mode(False)  # no game here: errors, but first restarts the same song
+    api.set_audio_mode(True)
+    api.play_index(0)
+    _wait_for(lambda: _names(events).count("tracks") >= 3)
+    api.set_transpose(3)
+    _wait_for(lambda: "notes_shift" in _names(events))
+    shifts = [p for n, p in events if n == "notes_shift"]
+    assert shifts[-1] == {"melodic": 3, "drums": 0}
+    assert _names(events).count("notes") <= 2  # resent only after the error cleared it
+    api.play_index(1)
+    _wait_for(lambda: api.get_notes()["notes"][:1] and api.get_notes()["notes"][0][2] == 72)
+
+
+def test_analysis_is_reused_from_disk_on_the_next_launch(tmp_path: Path, monkeypatch) -> None:
+    import web.api
+    song = _song(tmp_path / "a.mid", [[60, 100]])
+    settings = tmp_path / "settings.json"
+    save_settings(AppSettings(playlist=[song]), settings)
+    first = Api(lambda *_: None, FakeShell(), settings_path=settings,
+                playlists_dir=tmp_path / "lib")
+    _wait_for(lambda: first.get_state()["files"][0]["duration"] is not None)
+    first.close()
+
+    def must_not_parse(_path: str):
+        raise AssertionError("re-analyzed a cached song")
+
+    monkeypatch.setattr(web.api, "analyze_song", must_not_parse)
+    second = Api(lambda *_: None, FakeShell(), settings_path=settings,
+                 playlists_dir=tmp_path / "lib")
+    _wait_for(lambda: second.get_state()["files"][0]["duration"] is not None)
+    assert second.get_state()["files"][0]["in_range"] == 0.5
+
+
 def test_update_check_and_install(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     from test_updater import PAYLOAD, fake_github
 

@@ -63,12 +63,28 @@ export class Visualizer {
     this.resize();
   }
 
-  /** notes: [[start, end, note, track, isDrum], ...], sorted by start. */
-  load(notes) {
-    this.notes = notes;
+  /**
+   * notes: [[start, end, note, track, isDrum], ...] as written, sorted by start;
+   * shifts: {melodic, drums} semitones the song is transposed by (see setShift).
+   */
+  load(notes, shifts = {}) {
+    this.written = notes;
     this.starts = notes.map((n) => n[0]);
     this.maxDuration = notes.reduce((max, n) => Math.max(max, n[1] - n[0]), 0);
     this.tracks = new Set(notes.map((n) => n[3]));
+    this.setShift(shifts);
+  }
+
+  /**
+   * Show the song transposed: drum-channel notes move by `drums` (0 in Audio
+   * mode, where they pick percussion sounds), all others by `melodic`. Done
+   * here so a transpose change only sends two numbers, not every note.
+   */
+  setShift({ melodic = 0, drums = 0 }) {
+    this.notes = melodic || drums
+      ? this.written.map(([start, end, note, track, isDrum]) =>
+        [start, end, Math.max(0, Math.min(127, note + (isDrum ? drums : melodic))), track, isDrum])
+      : this.written;
   }
 
   clear() {
@@ -87,6 +103,7 @@ export class Visualizer {
   setSkin(skin, palette) {
     this.skin = skin;
     this.palette = palette;
+    this.keyboardKey = null;  // redraw the cached keyboard in the new colors
   }
 
   /** A tiling pattern of one dark row per period - one fill per frame, not a line per row. */
@@ -270,37 +287,73 @@ export class Visualizer {
     ctx.shadowBlur = 0;
   }
 
+  /**
+   * Draw the keyboard. The idle keyboard (88 gradient keys) is drawn once into
+   * an offscreen canvas and copied each frame; only sounding keys are painted
+   * on top - plus the black keys next to a sounding white key, which its
+   * repaint would otherwise cover.
+   */
   drawKeyboard(top, keyboardHeight, sounding) {
-    const { ctx, width, skin, palette } = this;
-    const piano = skin.piano;
-    const radius = Math.min(KEY_CORNER_RADIUS, skin.radius_sm);
-    const drawKey = (key, height, colors, stroke) => {
-      const x = key.x * width;
-      const gradient = ctx.createLinearGradient(0, top, 0, top + height);
-      gradient.addColorStop(0, colors[0]);
-      gradient.addColorStop(1, colors[1]);
-      ctx.fillStyle = gradient;
-      ctx.beginPath();
-      ctx.roundRect(x, top, key.width * width, height, radius);
-      ctx.fill();
-      if (stroke) {
-        ctx.strokeStyle = stroke;
-        ctx.stroke();
+    const { ctx, canvas } = this;
+    const cacheKey = `${canvas.width}x${canvas.height}:${top}:${keyboardHeight}`;
+    if (this.keyboardKey !== cacheKey) {
+      this.keyboardKey = cacheKey;
+      this.keyboard ??= document.createElement("canvas");
+      this.keyboard.width = canvas.width;
+      this.keyboard.height = canvas.height;
+      const cached = this.keyboard.getContext("2d");
+      cached.setTransform(canvas.width / this.width, 0, 0, canvas.width / this.width, 0, 0);
+      for (const white of [true, false]) {  // black keys sit on top of the white ones
+        for (const key of this.layout) {
+          if (key.white === white) this.drawKey(cached, key, top, keyboardHeight, null);
+        }
       }
-    };
-    for (const key of this.layout) {
-      if (!key.white) continue;
-      const glow = sounding.get(key.note);
-      drawKey(key, keyboardHeight,
-        glow ? [lighter(glow, 150), glow] : [piano.white_top, piano.white_bottom],
-        piano.border || palette.BACKGROUND);
     }
-    for (const key of this.layout) {
-      if (key.white) continue;
-      const glow = sounding.get(key.note);
-      drawKey(key, keyboardHeight * BLACK_KEY_HEIGHT_RATIO,
-        glow ? [lighter(glow, 140), darker(glow, 110)] : [piano.black_top, piano.black_bottom],
-        piano.border);
+    // Copy just the keyboard band, pixel for pixel.
+    const y = Math.floor(top * (canvas.width / this.width));
+    ctx.save();
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
+    ctx.drawImage(this.keyboard, 0, y, canvas.width, canvas.height - y,
+      0, y, canvas.width, canvas.height - y);
+    ctx.restore();
+    if (!sounding.size) return;
+    const blacks = new Set();
+    for (const [note, glow] of sounding) {
+      const key = this.byNote.get(note);
+      if (!key.white) {
+        blacks.add(note);
+        continue;
+      }
+      this.drawKey(ctx, key, top, keyboardHeight, glow);
+      blacks.add(note - 1).add(note + 1);
+    }
+    for (const note of blacks) {
+      const key = this.byNote.get(note);
+      if (key && !key.white) this.drawKey(ctx, key, top, keyboardHeight, sounding.get(note));
+    }
+  }
+
+  /** One piano key, idle (glow null) or lit in the `glow` color. */
+  drawKey(ctx, key, top, keyboardHeight, glow) {
+    const { width, skin, palette } = this;
+    const piano = skin.piano;
+    const height = key.white ? keyboardHeight : keyboardHeight * BLACK_KEY_HEIGHT_RATIO;
+    const colors = key.white
+      ? (glow ? [lighter(glow, 150), glow] : [piano.white_top, piano.white_bottom])
+      : (glow ? [lighter(glow, 140), darker(glow, 110)] : [piano.black_top, piano.black_bottom]);
+    const stroke = key.white ? piano.border || palette.BACKGROUND : piano.border;
+    const gradient = ctx.createLinearGradient(0, top, 0, top + height);
+    gradient.addColorStop(0, colors[0]);
+    gradient.addColorStop(1, colors[1]);
+    ctx.fillStyle = gradient;
+    ctx.beginPath();
+    ctx.roundRect(key.x * width, top, key.width * width, height,
+      Math.min(KEY_CORNER_RADIUS, skin.radius_sm));
+    ctx.fill();
+    if (stroke) {
+      ctx.strokeStyle = stroke;
+      ctx.lineWidth = 1;
+      ctx.stroke();
     }
   }
 }

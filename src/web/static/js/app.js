@@ -36,6 +36,7 @@ let lastSecond = -1;
 let lastTelemetry = -Infinity;  // so the first frame fills the HUD readouts
 let toastTimer = 0;
 let songsRenderQueued = false;
+let renderedSongsKey = null;  // the search + song paths the list's rows were built for
 let keyBindings = null;
 let capturing = null;  // {octave, degree} while the key editor waits for a key
 const clock = new Clock();
@@ -126,26 +127,45 @@ async function switchPlaylist(name) {
   renderSongs();
 }
 
+/**
+ * Render the playlist. Rows are only rebuilt when the songs or the search
+ * change; otherwise (play/pause, F-keys, analysis details...) each existing
+ * row is patched, and its text only rewritten if it actually changed - a
+ * full rebuild of a few hundred rows on every state event was the slow part.
+ */
 function renderSongs() {
   const list = $("song-list");
   const needle = $("search").value.trim().toLowerCase();
-  list.replaceChildren(...state.files.flatMap((file, index) => {
-    if (needle && !`${file.artist} ${file.title}`.toLowerCase().includes(needle)) return [];
-    const item = document.createElement("li");
-    item.className = "song";
-    item.draggable = true;
-    item.dataset.index = index;
-    item.classList.toggle("selected", index === selected);
-    item.classList.toggle("playing", index === state.now_playing);
-    item.innerHTML = `<span class="glyph">&#9654;</span><span class="title"></span>
-      <span class="details"></span><span class="artist"></span>`;
-    item.querySelector(".title").textContent = file.title;
-    item.querySelector(".artist").textContent = file.artist;
-    item.querySelector(".details").replaceChildren(...songDetails(file));
-    item.title = file.path;
-    return [item];
-  }));
+  const key = `${needle}\n${state.files.map((file) => file.path).join("\n")}`;
+  if (key !== renderedSongsKey) {
+    renderedSongsKey = key;
+    list.replaceChildren(...state.files.flatMap((file, index) => {
+      if (needle && !`${file.artist} ${file.title}`.toLowerCase().includes(needle)) return [];
+      const item = document.createElement("li");
+      item.className = "song";
+      item.draggable = true;
+      item.dataset.index = index;
+      item.innerHTML = `<span class="glyph">&#9654;</span><span class="title"></span>
+        <span class="details"></span><span class="artist"></span>`;
+      item.title = file.path;
+      return [item];
+    }));
+  }
+  for (const item of list.children) patchSong(item, state.files[Number(item.dataset.index)]);
   $("empty-songs").classList.toggle("hidden", state.files.length > 0);
+}
+
+function patchSong(item, file) {
+  const index = Number(item.dataset.index);
+  item.classList.toggle("selected", index === selected);
+  item.classList.toggle("playing", index === state.now_playing);
+  const signature = [file.title, file.artist, file.duration, file.tracks, file.in_range,
+    file.transpose].join("\n");
+  if (item.dataset.signature === signature) return;
+  item.dataset.signature = signature;
+  item.querySelector(".title").textContent = file.title;
+  item.querySelector(".artist").textContent = file.artist;
+  item.querySelector(".details").replaceChildren(...songDetails(file));
 }
 
 /**
@@ -310,8 +330,11 @@ function onEvent(name, payload) {
       clock.set(payload);
       break;
     case "notes":
-      visualizer.load(payload.notes);
+      visualizer.load(payload.notes, payload);
       lastTelemetry = -Infinity;  // refresh the HUD readouts on the next frame
+      break;
+    case "notes_shift":
+      visualizer.setShift(payload);
       break;
     case "tracks":
       state.tracks = payload.tracks;
@@ -691,6 +714,8 @@ async function init() {
   api = await connectBackend(onEvent);
   visualizer = new Visualizer($("visualizer"), await api.get_piano_layout());
   state = await api.get_state();
+  const shown = await api.get_notes();  // a reloaded page gets the playing song's notes back
+  visualizer.load(shown.notes, shown);
   selected = state.current;
   buildTelemetry();
   bindUi();

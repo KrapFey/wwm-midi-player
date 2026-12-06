@@ -71,6 +71,7 @@ export async function createMockApi(onEvent) {
     get_state: async () => snapshotState(),
     get_clock: async () => clock,
     get_piano_layout: async () => snapshot.layout,
+    get_notes: async () => ({ notes: snapshot.notes, melodic: 0, drums: 0 }),
     add_files: async () => snapshotState(),
     clear_playlist: async () => ({ ...snapshotState(), files: [], current: -1, now_playing: -1 }),
     import_playlist: async () => snapshotState(),

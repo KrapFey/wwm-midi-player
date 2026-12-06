@@ -120,7 +120,7 @@ def test_master_volume_scales_file_channel_volume(tmp_path: Path) -> None:
     assert ("cc", 0, 7, 100 * (127 // 2) // 127) in synth.calls
 
 
-def test_transpose_shifts_sounded_notes_and_reported_events(tmp_path: Path) -> None:
+def test_transpose_shifts_sounded_notes_but_reports_events_as_written(tmp_path: Path) -> None:
     path = _write_midi(tmp_path / "song.mid", [[60, 62]])
     synth = FakeSynth()
     reported: list[int] = []
@@ -128,7 +128,13 @@ def test_transpose_shifts_sounded_notes_and_reported_events(tmp_path: Path) -> N
     PlaybackEngine(path, synth, is_audio=True, callbacks=callbacks, transpose=-12).run()
     assert synth.notes_on() == [48, 50]
     assert ("noteoff", 0, 48) in synth.calls
-    assert reported == [48, 50]
+    assert reported == [60, 62]  # the visualizer applies transpose_shifts() itself
+
+
+def test_transpose_shifts_move_drums_only_in_wwm_mode() -> None:
+    from utils.playback_engine import transpose_shifts
+    assert transpose_shifts(5, is_audio=True) == (5, 0)
+    assert transpose_shifts(5, is_audio=False) == (5, 5)
 
 
 def _single_track(path: Path, *messages: mido.Message) -> str:
@@ -154,12 +160,9 @@ def test_audio_transpose_leaves_drum_sounds_alone(tmp_path: Path) -> None:
                          mido.Message("note_off", channel=9, note=38, time=STEP_TICKS),
                          mido.Message("note_off", channel=0, note=60, time=0))
     synth = FakeSynth()
-    reported: list[int] = []
-    callbacks = PlaybackCallbacks(on_notes=lambda notes: reported.extend(n.note for n in notes))
-    PlaybackEngine(path, synth, is_audio=True, callbacks=callbacks, transpose=5).run()
+    PlaybackEngine(path, synth, is_audio=True, transpose=5).run()
     assert sorted(synth.notes_on()) == [38, 65]  # snare stays a snare
     assert ("noteoff", 9, 38) in synth.calls
-    assert sorted(reported) == [38, 65]
 
 
 def test_file_without_notes_is_reported_unplayable_not_ended(tmp_path: Path) -> None:

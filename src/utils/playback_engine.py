@@ -7,7 +7,7 @@ call that web.api.Api runs on its own threading.Thread.
 
 import time
 from collections.abc import Callable
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field
 from functools import lru_cache
 from pathlib import Path
 
@@ -123,6 +123,23 @@ def _parse_song(filename: str, _mtime_ns: int, _size: int) -> ParsedSong:
                       build_playback_messages(midi))
 
 
+def transpose_shifts(transpose: int, *, is_audio: bool) -> tuple[int, int]:
+    """Return the (melodic, drum) semitone shifts a song transpose applies.
+
+    In Audio mode drum-channel notes stay put: there a note number picks a
+    percussion instrument (kick, snare...), not a pitch. In WWM mode every
+    note is just a key, so drums move with the rest.
+
+    Args:
+        transpose: The song's transpose in semitones.
+        is_audio: True for Audio mode, False for WWM mode.
+
+    Returns:
+        (shift for non-drum notes, shift for drum-channel notes).
+    """
+    return transpose, 0 if is_audio else transpose
+
+
 def _ignore(*_args: object) -> None:
     """Default no-op callback."""
 
@@ -133,7 +150,8 @@ class PlaybackCallbacks:
 
     Attributes:
         on_duration: The song's total duration in seconds, once parsed.
-        on_notes: Every note event (for a visualizer), once parsed.
+        on_notes: Every note event (for a visualizer), once parsed - as
+            written, not transposed: shift them like transpose_shifts() says.
         on_tracks: The tracks that produced notes (for a mute panel), once parsed.
         on_error: A user-facing error message; playback stops afterward.
         on_ended: The song finished on its own (not stopped/errored).
@@ -177,8 +195,8 @@ class PlaybackEngine:
         set_muted_tracks() updates it live while the engine is running.
 
         transpose shifts every note by that many semitones - in both modes,
-        so Audio mode previews what WWM mode will press - and the note events
-        reported to on_notes are shifted to match.
+        so Audio mode previews what WWM mode will press (see transpose_shifts
+        for drums).
 
         Args:
             filename: Path to the MIDI file to play.
@@ -194,7 +212,7 @@ class PlaybackEngine:
         self.__filename: str = filename
         self.__synth: tinysoundfont.Synth|None = synth
         self.__callbacks: PlaybackCallbacks = callbacks or PlaybackCallbacks()
-        self.__transpose: int = transpose
+        self.__shifts: tuple[int, int] = transpose_shifts(transpose, is_audio=is_audio)
         # Only WWM mode sends keys; don't touch the keybindings file otherwise.
         self.__key_manager: KeyManager|None = None if is_audio else KeyManager()
         self.__running: bool = True
@@ -295,10 +313,7 @@ class PlaybackEngine:
             synth.noteoff(msg.channel, note)
 
     def __shifted(self, channel: int, note: int) -> int:
-        """Return note after the song's transpose.
-
-        In Audio mode drum-channel notes stay put: there a note number picks
-        a percussion instrument (kick, snare...), not a pitch.
+        """Return note after the song's transpose (drums per transpose_shifts).
 
         Args:
             channel: The note's MIDI channel.
@@ -307,9 +322,8 @@ class PlaybackEngine:
         Returns:
             The note number to play.
         """
-        if self.__is_audio and channel == DRUM_CHANNEL:
-            return note
-        return transposed(note, self.__transpose)
+        melodic, drums = self.__shifts
+        return transposed(note, drums if channel == DRUM_CHANNEL else melodic)
 
     def __flush_tick_events(self, handle: int, synth: tinysoundfont.Synth|None,
                                   tick_events: list[tuple[int, mido.Message]],
@@ -439,11 +453,9 @@ class PlaybackEngine:
         natural_end: bool = True
         try:
             self.__callbacks.on_duration(song.duration)
-            events: list[NoteEvent] = song.events
-            if self.__transpose:
-                events = [replace(event, note=self.__shifted(event.channel, event.note))
-                          for event in events]
-            self.__callbacks.on_notes(events)
+            # As written: the visualizer applies the transpose itself (see
+            # on_notes), so a transpose/mode restart needn't copy every note.
+            self.__callbacks.on_notes(song.events)
             self.__callbacks.on_tracks(song.tracks)
             messages: list[PlaybackMessage] = song.messages
             current_song_time: float = .0

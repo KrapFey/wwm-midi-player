@@ -27,10 +27,16 @@ from typing import Protocol
 
 import tinysoundfont
 
+from utils.analysis_cache import AnalysisCache
 from utils.app_settings import SETTINGS_PATH, AppSettings, load_settings, save_settings
 from utils.note_events import NoteEvent, TrackSummary
 from utils.piano_layout import MIDI_NOTE_MAX, MIDI_NOTE_MIN, is_white_key, key_width, key_x_position
-from utils.playback_engine import PlaybackCallbacks, PlaybackEngine, create_synth
+from utils.playback_engine import (
+    PlaybackCallbacks,
+    PlaybackEngine,
+    create_synth,
+    transpose_shifts,
+)
 from utils.playlist import (
     expand_midi_paths,
     index_after_move,
@@ -69,6 +75,7 @@ BINDABLE_KEY: re.Pattern[str] = re.compile(r"^[A-Z0-9]$")
 # The playlist library lives next to the app (beside the .exe when installed).
 PLAYLISTS_DIR: Path = APP_ROOT / "playlists"
 DEFAULT_PLAYLIST: str = "My Playlist"
+ANALYSIS_CACHE_NAME: str = "analysis_cache.json"  # stored beside the settings file
 
 
 class Shell(Protocol):
@@ -148,6 +155,14 @@ class Api:
         # WWM-range fractions by (path, transpose): get_state() needs one per
         # song, and recounting every note of a big playlist each time is slow.
         self.__in_range: dict[tuple[str, int], float] = {}
+        # The notes the page's visualizer holds (path, as-written notes) and
+        # their (melodic, drum) shifts: restarts of the same song send only
+        # changed shifts instead of every note again.
+        self.__shown_notes: tuple[str, list[list]]|None = None
+        self.__shown_shifts: tuple[int, int] = (0, 0)
+        # Analyses from earlier launches, so only new/changed files are read.
+        self.__analysis_cache: AnalysisCache = AnalysisCache(
+            settings_path.with_name(ANALYSIS_CACHE_NAME))
         # Unplayable songs skipped in a row; reaching one again means every
         # remaining song failed, so playback stops instead of looping.
         self.__failed: set[str] = set()
@@ -229,6 +244,17 @@ class Api:
         if engine is None or not self.__is_playing():
             return {"position": 0.0, "playing": False}
         return {"position": engine.elapsed_seconds(), "playing": engine.advancing}
+
+    def get_notes(self) -> dict:
+        """Return the visualizer's notes for the loaded song (for a page that just loaded).
+
+        Returns:
+            {"notes": [[start, end, note, track, is_drum], ...] as written,
+            "melodic": shift, "drums": shift}; no notes when nothing is loaded.
+        """
+        shown: tuple[str, list[list]]|None = self.__shown_notes
+        melodic, drums = self.__shown_shifts
+        return {"notes": shown[1] if shown else [], "melodic": melodic, "drums": drums}
 
     @staticmethod
     def get_piano_layout() -> list[list]:
@@ -792,6 +818,7 @@ class Api:
                     active_playlist=self.__playlist,
                 ), self.__settings_path)
             finally:  # even if saving fails (e.g. no write access), stop the music
+                self.__analysis_cache.save()
                 self.__stop_engine()
                 if self.__synth is not None:
                     self.__synth.stop()
@@ -879,10 +906,11 @@ class Api:
         """Analyze queued songs one by one, pushing each result to the page."""
         while True:
             path: str = self.__analysis_queue.get()
-            if path in self.__analyses:
-                continue
-            self.__analysis(path)
-            self.__emit("details", self.__file_entry(path))
+            if path not in self.__analyses:
+                self.__analysis(path)
+                self.__emit("details", self.__file_entry(path))
+            if self.__analysis_queue.empty():
+                self.__analysis_cache.save()  # caught up: persist what was learned
 
     def __analysis(self, path: str) -> SongAnalysis|None:
         """Return a song's cached analysis, computing it now if needed.
@@ -894,10 +922,14 @@ class Api:
             The analysis, or None if the file couldn't be read.
         """
         if path not in self.__analyses:
-            try:
-                self.__analyses[path] = analyze_song(path)
-            except Exception:  # noqa: BLE001 - any unreadable file just has no details
-                self.__analyses[path] = None
+            analysis: SongAnalysis|None = self.__analysis_cache.get(path)
+            if analysis is None:
+                try:
+                    analysis = analyze_song(path)
+                    self.__analysis_cache.put(path, analysis)
+                except Exception:  # noqa: BLE001 - any unreadable file just has no details
+                    analysis = None
+            self.__analyses[path] = analysis
         return self.__analyses[path]
 
     def __is_playing(self) -> bool:
@@ -920,9 +952,10 @@ class Api:
         self.__current = index
 
     def __reset_song_state(self) -> None:
-        """Forget the loaded song's duration, tracks, and mute/solo state."""
+        """Forget the loaded song's duration, tracks, notes, and mute/solo state."""
         self.__duration = 0.0
         self.__tracks = []
+        self.__shown_notes = None  # the page clears its visualizer here too
         self.__muted.clear()
         self.__soloed = None
 
@@ -970,7 +1003,9 @@ class Api:
         holder: list[PlaybackEngine] = []
         engine: PlaybackEngine = PlaybackEngine(
             path, synth, self.__is_audio, start_offset, frozenset(self.__muted),
-            self.__callbacks_for(holder), transpose=self.__transpose.get(path, 0))
+            self.__callbacks_for(holder, path, transpose_shifts(self.__transpose.get(path, 0),
+                                                                is_audio=self.__is_audio)),
+            transpose=self.__transpose.get(path, 0))
         holder.append(engine)
         engine.set_volume(self.__volume)
         if paused:
@@ -981,7 +1016,8 @@ class Api:
         self.__thread.start()
         self.__emit("state", self.get_state())
 
-    def __callbacks_for(self, holder: list[PlaybackEngine]) -> PlaybackCallbacks:
+    def __callbacks_for(self, holder: list[PlaybackEngine], path: str,
+                        shifts: tuple[int, int]) -> PlaybackCallbacks:
         """Build the engine callbacks that forward progress to the page.
 
         Every callback first checks that its engine is still the current one:
@@ -991,6 +1027,8 @@ class Api:
 
         Args:
             holder: Receives the engine right after it's constructed.
+            path: The song the engine plays.
+            shifts: Its (melodic, drum) transpose, for the visualizer.
 
         Returns:
             The callbacks for a new engine.
@@ -1013,8 +1051,20 @@ class Api:
         def on_notes(events: list[NoteEvent]) -> None:
             if not current():
                 return
-            self.__emit("notes", {"notes": [[e.start, e.end, e.note, e.track, e.is_drum]
-                                            for e in events]})
+            melodic, drums = shifts
+            shown: tuple[str, list[list]]|None = self.__shown_notes
+            if shown is not None and shown[0] == path:
+                # A seek/transpose/mode restart of the same song: the page
+                # already has its notes (a dense song's are megabytes), so
+                # only a changed transpose needs sending.
+                if self.__shown_shifts != shifts:
+                    self.__shown_shifts = shifts
+                    self.__emit("notes_shift", {"melodic": melodic, "drums": drums})
+                return
+            notes: list[list] = [[e.start, e.end, e.note, e.track, e.is_drum] for e in events]
+            self.__shown_notes = (path, notes)
+            self.__shown_shifts = shifts
+            self.__emit("notes", {"notes": notes, "melodic": melodic, "drums": drums})
 
         def on_tracks(tracks: list[TrackSummary]) -> None:
             if not current():
@@ -1027,6 +1077,7 @@ class Api:
             if not current():
                 return
             self.__now_playing = -1
+            self.__shown_notes = None  # the page clears its visualizer on errors
             self.__emit("error", {"message": message})
             self.__emit("clock", {"position": 0.0, "playing": False})
 
