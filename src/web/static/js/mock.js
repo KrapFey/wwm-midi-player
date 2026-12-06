@@ -24,6 +24,7 @@ export async function createMockApi(onEvent) {
   state.skin = params.get("skin") ?? state.skin;
   state.theme = params.get("theme") ?? state.theme;
   if (params.has("wwm")) state.is_audio = false;
+  state.key_method ??= "post";
   if (params.has("solo")) {
     state.soloed = Number(params.get("solo"));
     state.muted = state.tracks.map((t) => t.index).filter((t) => t !== state.soloed);
@@ -108,6 +109,7 @@ export async function createMockApi(onEvent) {
     auto_transpose: async () => snapshotState(),
     set_volume: async (value) => { state.volume = value; },
     set_audio_mode: async (isAudio) => { state.is_audio = isAudio; emit("state", snapshotState()); },
+    set_key_method: async (method) => { state.key_method = method; emit("state", snapshotState()); },
     set_shuffle: async () => {},
     set_repeat: async () => {},
     set_skin: async (name) => { state.skin = name; },

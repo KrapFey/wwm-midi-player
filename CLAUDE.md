@@ -83,51 +83,64 @@ its exe (Program Files; it runs elevated, so that's writable).
 - **All logic and state live in Rust.** `api::Api` holds the state behind one `Mutex`; the page
   renders `get_state()` and forwards input by calling Api methods.
 - **The bridge.** `js/bridge.js` turns every `api.<name>(...args)` into one Tauri command,
-  `invoke("call", {name, args})`; `Api::call` dispatches by name (positional JSON args). Backend
-  → page: `emit(name, payload)` becomes a Tauri `"app"` event carrying `[name, payload]`, sent to
-  every window (main + mini). Events: `state`, `details`, `duration`, `clock`, `notes`,
-  `notes_shift`, `tracks`, `error`, `status`, `update`. Without Tauri (a plain browser) the
-  bridge falls back to `js/mock.js`.
+  `invoke("call", {name, args})`; `Api::call` dispatches by name (positional JSON args; methods
+  that only act are in `Api::command`). Backend → page: `emit(name, payload)` becomes a Tauri
+  `"app"` event carrying `[name, payload]`, sent to every window (main + mini). Events: `state`,
+  `details`, `duration`, `clock`, `notes`, `notes_shift`, `tracks`, `error`, `status`, `update`,
+  `drag`. Without Tauri (a plain browser) the bridge uses `js/mock.js`.
+- **Keep payloads small.** `get_state()` is complete (with every skin); `state` *events* are
+  partial - never the skins (they don't change while running), the song list only when it changed
+  (`Api::emit_state(with_files)`) - and the page merges them (`applyState`). Song details arrive
+  as batches (`details`: an array; the analysis thread drains its queue, analyzes in parallel).
+  The visualizer's notes are binary: a `notes` event only says a new song started; the page then
+  calls the `notes` command, which returns `Api::notes_binary` raw bytes (an ArrayBuffer,
+  ~10 bytes a note) that `bridge.js#decodeNotes` unpacks. A transpose/mode change sends only
+  `notes_shift`.
 - **Timing never moves to JS.** The page animates from a clock snapshot (`{position, playing}`
   pushed on changes and resynced every second by `get_clock`; `js/clock.js`).
 - **Threading.** `call` runs on a blocking worker (`spawn_blocking`): file dialogs block. The
-  playback thread never takes the Api lock - it sends `EngineEvent`s (`ClockStarted`, `Ended`),
-  tagged with the engine's generation, to an `engine-events` thread that handles them under the
-  lock and ignores stale generations. Stopping an engine (dropping it) joins its thread while the
-  lock is held, which is safe exactly because of that rule. Song analysis runs on its own thread
-  (parse outside the lock, then insert + emit `details`).
+  playback thread never takes the Api lock - it sends `EngineEvent::Ended`, tagged with the
+  engine's generation, to an `engine-events` thread that handles it under the lock and ignores
+  stale generations. Dropping an engine joins its thread while the lock is held, which is safe
+  exactly because of that rule.
 - **Shell** (`api::Shell`) is everything needing real windows - dialogs, Explorer, the mini
   player, opening URLs, running an update's installer - so `Api` is testable with a fake.
-- **Drag & drop.** Tauri's native file drop (window `DragDrop` event) gives real paths →
-  `Api::add_paths`. On Windows that disables HTML5 drag-and-drop in the page, so reordering
-  songs uses pointer events (`bindSongList` in `js/app.js`).
+- **Drag & drop.** Tauri's native file drop (window `DragDrop` events) gives real paths →
+  `Api::add_paths`, and Enter/Leave become `drag` events that show the page's drop overlay. On
+  Windows native file drop disables HTML5 drag-and-drop in the page, so reordering songs uses
+  pointer events (`bindSongList` in `js/app.js`).
+- **Plugins:** single-instance (a second launch focuses the first - two players would both send
+  keys), window-state (window sizes/positions, the mini player's too), dialog, global-shortcut.
 
 ## How playback works (src-tauri/src/engine.rs)
 
-- `Api::start` parses the song (`midi::parse`; the last 2 are cached by path + mtime for instant
-  seek/transpose restarts), then `Engine::start` plays `song.messages` - every
-  note_on/note_off/control_change/program_change, track-tagged and time-sorted (stable, so
-  same-instant messages keep their file order) - on a dedicated thread.
-- Wait: sleep until ~1.5ms before the next event (Rust's sleep uses high-resolution timers on
-  Windows), then spin to the exact instant; long rests are slept in ≤20ms chunks so pause/stop/
-  volume react promptly. Same-instant notes are one chord (WWM: one `play_chord`).
-- Notes: `note_on` is skipped for muted tracks (live set from `set_muted`); note_offs always pass,
-  so a note muted mid-way still ends. A `note_on` at velocity 0 is a note-off (the parser makes it
-  one). Audio → `Synth`; WWM → `KeyOutput::play_chord` (`keys::GameKeys`: notes folded into 48-83
-  by octaves, duplicates after folding sent once).
+- `Api::start` parses the song and starts one `Engine` for it, which plays `song.messages` -
+  every note_on/note_off/control_change/program_change, track-tagged and time-sorted (stable, so
+  same-instant messages keep their file order) - on a dedicated thread. A new song gets a new
+  engine; everything else is a **live command** to the running one: `seek`, `set_transpose`,
+  `set_output` (Audio ↔ WWM, or a new key method), `toggle_pause`, `set_muted`.
+- Wait: long rests sleep on a `Condvar` that every command notifies, so pause/resume/seek/stop
+  take effect at once. The last 20ms before an event use a high-resolution sleep then a spin to
+  the exact instant (Windows condvar timeouts are only ~15ms accurate). Same-instant notes are one
+  chord (WWM: one `play_chord`).
+- Notes: `note_on` is skipped for muted tracks; note_offs always pass, so a note muted mid-way
+  still ends. A `note_on` at velocity 0 is a note-off (the parser makes it one). Audio → `Synth`;
+  WWM → `KeyOutput::play_chord` (`keys::GameKeys`: notes folded into 48-83 by octaves,
+  duplicates after folding sent once; `KeyMethod::PostMessage` to the game window, or
+  `SendInput` - real keyboard input to the focused window - chosen in Settings).
 - Transpose: `transpose_shifts(transpose, is_audio)` → (melodic, drum) shifts; drums stay put in
-  Audio mode (there a note number picks a percussion sound). The visualizer gets notes **as
-  written** plus the shifts and applies them itself (`Visualizer.setShift`), so restarting the same
-  song sends only `notes_shift`, never the notes again (`Api::show_notes`).
-- Volume: the slider is a *master* multiplier - each channel's own CC7 (GM default 100) is kept as
-  its base and sent as `base * volume / 127`, so a file's mix balance survives.
-- Seek: restart with `offset`; the engine fast-forwards (applying CC/program changes, sounding
-  nothing). Pause is exact (`toggle_pause` freezes the position at that moment; resume re-anchors);
-  an engine can start paused, so seek/transpose/mode changes keep a pause.
+  Audio mode (there a note number picks a percussion sound). Changing it silences sounding notes
+  (their note-offs would come at the new pitch). The visualizer gets notes **as written** plus
+  the shifts and applies them itself (`Visualizer.setShift`).
+- Seek: the engine finds the first event at the target (the stored target, not the clock - that
+  has moved on by microseconds and would skip a note exactly there) and replays CC/program
+  changes before it, so instruments are right. A new output gets the same replay. Pause is exact
+  and survives seeks/transposes/mode switches.
+- Volume: `Synth::set_volume` sets rustysynth's master volume (squared curve, 0.5 at full); a
+  file's own channel volumes (CC7) pass through, so its mix balance survives.
 - Unplayable songs (unreadable, or no notes) report an `error` and are skipped; a run where every
   song fails (e.g. one empty file on repeat) stops instead of looping (`Api::skip_unplayable`).
 - Duration = time of the last note event (tracks are often padded with silence after it).
-
 ## MIDI reading (src-tauri/src/smf.rs, midi.rs)
 
 `smf.rs` is a small **lenient** reader on purpose: real files often keep using running status
@@ -227,7 +240,8 @@ fresh `--user-data-dir` per run and `?notransition`. `js/mock.js` documents URL 
 set up views (`?tab=`, `?wwm`, `?solo=`, `?click=<id>`, `?contextmenu=<n>`, `?keys`,
 `?error=<text>`, `?animtime=<ms>`; `mini.html` for the mini player). The real app can be driven
 end to end: start it with `WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS=--remote-debugging-port=<port>`
-(and `WWM_HOME=<temp dir>` so real data isn't touched), then evaluate JS over the DevTools
+(and `WWM_HOME=<temp dir>` so real data isn't touched, plus `WEBVIEW2_USER_DATA_FOLDER=<temp dir>` -
+a second WebView2 can't share the app's data folder with different options, e.g. while you use the app), then evaluate JS over the DevTools
 protocol, e.g. `window.__TAURI__.core.invoke("call", {name: "get_state", args: []})`.
 
 ## Known rough edges

@@ -153,6 +153,32 @@ pub trait KeyOutput: Send {
     fn play_chord(&self, notes: &[i32]);
 }
 
+/// How keys reach the game.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KeyMethod {
+    /// Key messages posted to the game window (works in the background).
+    PostMessage,
+    /// Real keyboard input (SendInput) to whatever window has focus - for
+    /// games that read the keyboard state, where posted Shift/Ctrl don't count.
+    SendInput,
+}
+
+impl KeyMethod {
+    pub fn from_name(name: &str) -> Self {
+        if name == "send" {
+            Self::SendInput
+        } else {
+            Self::PostMessage
+        }
+    }
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::PostMessage => "post",
+            Self::SendInput => "send",
+        }
+    }
+}
+
 #[cfg(windows)]
 pub use windows_impl::GameKeys;
 
@@ -161,7 +187,8 @@ mod windows_impl {
     use super::*;
     use windows_sys::Win32::Foundation::HWND;
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-        MapVirtualKeyW, VkKeyScanW, MAPVK_VK_TO_VSC, VK_CONTROL, VK_SHIFT,
+        MapVirtualKeyW, SendInput, VkKeyScanW, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT,
+        KEYEVENTF_KEYUP, KEYEVENTF_SCANCODE, MAPVK_VK_TO_VSC, VK_CONTROL, VK_SHIFT,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         FindWindowW, PostMessageW, WM_KEYDOWN, WM_KEYUP,
@@ -173,17 +200,22 @@ mod windows_impl {
         vk: u16,
     }
 
-    /// Posts key down/up messages to the game window (as the Python app does).
+    /// Sends notes to the game as its Konghou keys.
     pub struct GameKeys {
         keys: [Option<Key>; 128],
         window: HWND,
+        method: KeyMethod,
     }
 
     // The handle is only an id passed to PostMessage.
     unsafe impl Send for GameKeys {}
 
+    fn scan_code(vk: u16) -> u32 {
+        unsafe { MapVirtualKeyW(vk as u32, MAPVK_VK_TO_VSC) }
+    }
+
     impl GameKeys {
-        pub fn new(bindings: &Keybindings) -> Result<Self, String> {
+        pub fn new(bindings: &Keybindings, method: KeyMethod) -> Result<Self, String> {
             let window = GAME_WINDOW_TITLES
                 .iter()
                 .map(|title| {
@@ -208,33 +240,60 @@ mod windows_impl {
                 let vk = (unsafe { VkKeyScanW(ch as u16) } & 0xFF) as u16;
                 keys[note as usize] = Some(Key { modifier, vk });
             }
-            Ok(Self { keys, window })
+            Ok(Self {
+                keys,
+                window,
+                method,
+            })
         }
 
         fn post(&self, key: Key) {
             let lparam = |vk: u16, down: bool| -> isize {
-                let scan = unsafe { MapVirtualKeyW(vk as u32, MAPVK_VK_TO_VSC) } as isize;
-                1 | (scan << 16) | if down { 0 } else { (1 << 30) | (1 << 31) }
+                1 | ((scan_code(vk) as isize) << 16) | if down { 0 } else { (1 << 30) | (1 << 31) }
             };
+            let send = |message, vk: u16, down| unsafe {
+                PostMessageW(self.window, message, vk as usize, lparam(vk, down));
+            };
+            if let Some(m) = key.modifier {
+                send(WM_KEYDOWN, m, true);
+            }
+            send(WM_KEYDOWN, key.vk, true);
+            send(WM_KEYUP, key.vk, false);
+            if let Some(m) = key.modifier {
+                send(WM_KEYUP, m, false);
+            }
+        }
+
+        /// One SendInput call per key (modifier down, key tap, modifier up), so
+        /// the modifier is really held while the key goes down.
+        fn send_input(&self, key: Key) {
+            let event = |vk: u16, up: bool| INPUT {
+                r#type: INPUT_KEYBOARD,
+                Anonymous: INPUT_0 {
+                    ki: KEYBDINPUT {
+                        wVk: 0,
+                        wScan: scan_code(vk) as u16,
+                        dwFlags: KEYEVENTF_SCANCODE | if up { KEYEVENTF_KEYUP } else { 0 },
+                        time: 0,
+                        dwExtraInfo: 0,
+                    },
+                },
+            };
+            let mut inputs = Vec::with_capacity(4);
+            if let Some(m) = key.modifier {
+                inputs.push(event(m, false));
+            }
+            inputs.push(event(key.vk, false));
+            inputs.push(event(key.vk, true));
+            if let Some(m) = key.modifier {
+                inputs.push(event(m, true));
+            }
             unsafe {
-                if let Some(m) = key.modifier {
-                    PostMessageW(self.window, WM_KEYDOWN, m as usize, lparam(m, true));
-                }
-                PostMessageW(
-                    self.window,
-                    WM_KEYDOWN,
-                    key.vk as usize,
-                    lparam(key.vk, true),
+                SendInput(
+                    inputs.len() as u32,
+                    inputs.as_ptr(),
+                    std::mem::size_of::<INPUT>() as i32,
                 );
-                PostMessageW(
-                    self.window,
-                    WM_KEYUP,
-                    key.vk as usize,
-                    lparam(key.vk, false),
-                );
-                if let Some(m) = key.modifier {
-                    PostMessageW(self.window, WM_KEYUP, m as usize, lparam(m, false));
-                }
             }
         }
     }
@@ -249,13 +308,15 @@ mod windows_impl {
                     continue;
                 }
                 if let Some(key) = self.keys[folded] {
-                    self.post(key);
+                    match self.method {
+                        KeyMethod::PostMessage => self.post(key),
+                        KeyMethod::SendInput => self.send_input(key),
+                    }
                 }
             }
         }
     }
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;

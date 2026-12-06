@@ -2,6 +2,30 @@
 
 All notable changes to this project are documented here.
 
+## [Unreleased]
+
+### Added
+
+- **Settings > Send keys by**: choose how WWM mode sends notes to the game - messages to the game
+  window (as before), or real keyboard input to the focused window, for when notes (especially
+  sharps and flats, played with Shift/Ctrl) don't come through.
+- Only one copy of the player runs at a time: opening it again brings the open one forward
+  (two would both send keys to the game).
+- The player remembers its window size and position, and the mini player's.
+
+### Changed
+
+- Seeking, transposing and switching between Audio and WWM happen instantly, without restarting
+  the song; pause, resume and stop respond immediately.
+- Faster with big playlists and dense songs: song details arrive in batches, dense songs'
+  falling notes load as compact binary data (Rush E: 1.8 MB instead of ~5 MB), and routine
+  updates to the window are a few hundred bytes instead of the whole playlist.
+- The volume slider controls the synthesizer's master volume directly.
+
+### Fixed
+
+- The "drop to add" overlay shows again while dragging files from Explorer over the window.
+
 ## [4.0.0] - 2026-12-06
 
 ### Changed

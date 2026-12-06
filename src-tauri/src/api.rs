@@ -1,15 +1,14 @@
-//! The backend the web page talks to - a port of src/web/api.py with the same
-//! method names, arguments, state shape and events, so the page runs
-//! unchanged on either backend (see js/bridge.js).
+//! The backend the web page talks to: every `api.<name>(...args)` call on the
+//! page (js/bridge.js) is dispatched by `Api::call`, and `emit` pushes events.
 //!
 //! Threading: public methods take one lock. The playback thread never takes
 //! it: it sends EngineEvents to an event thread that handles them under the
-//! lock, tagged with an engine generation so stale ones are ignored. (Python
-//! needed "callbacks must never take the lock" as a rule; here it can't happen.)
+//! lock, tagged with an engine generation so a replaced engine's are ignored.
+//! Seek/transpose/mode/pause/mute are live commands to the running engine.
 
 use crate::analysis::{Analysis, MAX_TRANSPOSE, NOTE_MAX, NOTE_MIN};
 use crate::engine::{transpose_shifts, Engine, EngineEvent, Options, Output, Synth};
-use crate::keys::{default_bindings, KeyOutput, Keybindings};
+use crate::keys::{default_bindings, KeyMethod, KeyOutput, Keybindings};
 use crate::midi::{self, Song, TrackSummary};
 use crate::playlist::*;
 use crate::settings::{self, Settings};
@@ -17,13 +16,15 @@ use crate::updater::{self, Release, APP_VERSION};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::{channel, Sender};
+use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::{Arc, Mutex, OnceLock};
 
 pub const DEFAULT_PLAYLIST: &str = "My Playlist";
 const SKINS_JSON: &str = include_str!("../data/skins.json");
 const PIANO_LAYOUT_JSON: &str = include_str!("../data/piano_layout.json");
-const PARSED_SONGS_KEPT: usize = 2;
+/// Songs analyzed per "details" event: big enough to batch a library, small
+/// enough that the playlist fills in progressively.
+const ANALYSIS_BATCH: usize = 64;
 
 /// What the backend needs from the desktop around it (Tauri in the app, fakes in tests).
 pub trait Shell: Send + Sync {
@@ -40,8 +41,9 @@ pub trait Shell: Send + Sync {
 
 pub type Emit = Arc<dyn Fn(&str, Value) + Send + Sync>;
 
-/// Creates WWM key output (the game window in the app; a recorder in tests).
-pub type KeyFactory = Arc<dyn Fn(&Keybindings) -> Result<Box<dyn KeyOutput>, String> + Send + Sync>;
+/// Creates WWM key output (the game in the app; a recorder in tests).
+pub type KeyFactory =
+    Arc<dyn Fn(&Keybindings, KeyMethod) -> Result<Box<dyn KeyOutput>, String> + Send + Sync>;
 /// Creates the Audio-mode synth (SoundFont-backed in the app).
 pub type SynthFactory = Arc<dyn Fn() -> Result<Arc<dyn Synth>, String> + Send + Sync>;
 
@@ -59,8 +61,9 @@ struct Inner {
     current: i64,
     now_playing: i64,
     engine: Option<Engine>,
+    /// The song the engine plays (notes for the visualizer, tracks).
+    song: Option<Arc<Song>>,
     generation: u64,
-    duration: f64,
     tracks: Vec<TrackSummary>,
     muted: HashSet<u16>,
     soloed: Option<u16>,
@@ -68,21 +71,27 @@ struct Inner {
     repeat: bool,
     volume: i64,
     is_audio: bool,
+    key_method: KeyMethod,
     skin: String,
     theme: String,
     transpose: BTreeMap<String, i64>,
     analyses: HashMap<String, Option<Arc<Analysis>>>,
-    in_range: HashMap<(String, i32), f64>,
     failed: HashSet<String>,
     playlist: String,
-    shown_notes: Option<(String, Arc<Vec<Value>>)>,
-    shown_shifts: (i32, i32),
-    songs: Vec<(String, std::time::SystemTime, Arc<Song>)>,
     synth: Option<Arc<dyn Synth>>,
     keybindings: Keybindings,
     release: Option<Release>,
     update: Value,
     random: u64,
+}
+
+impl Inner {
+    fn playing(&self) -> bool {
+        self.engine.as_ref().is_some_and(|e| !e.is_finished())
+    }
+    fn transpose_of(&self, path: &str) -> i32 {
+        *self.transpose.get(path).unwrap_or(&0) as i32
+    }
 }
 
 pub struct Api {
@@ -177,16 +186,15 @@ impl Api {
             .take(saved.current_index.max(0) as usize)
             .filter(|f| Path::new(f).exists())
             .count() as i64;
-        let current = before.min(files.len() as i64 - 1);
         let (analysis_queue, analysis_rx) = channel::<String>();
         let (engine_events, events_rx) = channel::<(u64, EngineEvent)>();
         let inner = Inner {
+            current: before.min(files.len() as i64 - 1),
             files,
-            current,
             now_playing: -1,
             engine: None,
+            song: None,
             generation: 0,
-            duration: 0.0,
             tracks: Vec::new(),
             muted: HashSet::new(),
             soloed: None,
@@ -194,6 +202,7 @@ impl Api {
             repeat: false,
             volume: saved.volume,
             is_audio: saved.is_audio_mode,
+            key_method: KeyMethod::from_name(&saved.key_method),
             skin: if skin_ok(&saved.skin) {
                 saved.skin.clone()
             } else {
@@ -206,12 +215,8 @@ impl Api {
             },
             transpose: saved.transpose.clone(),
             analyses: HashMap::new(),
-            in_range: HashMap::new(),
             failed: HashSet::new(),
             playlist,
-            shown_notes: None,
-            shown_shifts: (0, 0),
-            songs: Vec::new(),
             synth: None,
             keybindings: Keybindings::load(&config.keybindings),
             release: None,
@@ -240,12 +245,7 @@ impl Api {
         let weak = Arc::downgrade(&api);
         std::thread::Builder::new()
             .name("song-analysis".into())
-            .spawn(move || {
-                for path in analysis_rx {
-                    let Some(api) = weak.upgrade() else { break };
-                    api.analyze(&path);
-                }
-            })
+            .spawn(move || analysis_worker(analysis_rx, weak))
             .unwrap();
         let weak = Arc::downgrade(&api);
         std::thread::Builder::new()
@@ -267,7 +267,6 @@ impl Api {
         Ok(match name {
             "get_state" => self.get_state(),
             "get_clock" => self.get_clock(),
-            "get_notes" => self.get_notes(),
             "get_piano_layout" => serde_json::from_str(PIANO_LAYOUT_JSON).unwrap(),
             "add_files" => {
                 let picked = self.shell.pick_midi_files();
@@ -285,73 +284,16 @@ impl Api {
             }
             "remove_file" => self.remove_file(arg_i64(args, 0)?),
             "move_file" => self.move_file(arg_i64(args, 0)?, arg_i64(args, 1)?),
-            "reveal_file" => {
-                self.reveal_file(arg_i64(args, 0)?);
-                Value::Null
-            }
             "clear_playlist" => self.clear_playlist(),
             "save_playlist" => json!(self.save_playlist()),
             "import_playlist" => self.import_playlist(),
             "switch_playlist" => self.switch_playlist(&arg_str(args, 0)?),
-            "play_index" => {
-                self.play_index(arg_i64(args, 0)?);
-                Value::Null
-            }
-            "play_pause" => {
-                self.play_pause();
-                Value::Null
-            }
-            "next_track" => {
-                self.next_track();
-                Value::Null
-            }
-            "previous_track" => {
-                self.previous_track();
-                Value::Null
-            }
-            "seek" => {
-                self.seek(arg_f64(args, 0)?);
-                Value::Null
-            }
             "set_transpose" => self.set_transpose(arg_i64(args, 0)?),
             "auto_transpose" => self.auto_transpose(),
-            "set_volume" => {
-                self.set_volume(arg_i64(args, 0)?);
-                Value::Null
-            }
-            "set_audio_mode" => {
-                self.set_audio_mode(arg_bool(args, 0));
-                Value::Null
-            }
-            "set_shuffle" => {
-                self.inner.lock().unwrap().shuffle = arg_bool(args, 0);
-                Value::Null
-            }
-            "set_repeat" => {
-                self.inner.lock().unwrap().repeat = arg_bool(args, 0);
-                Value::Null
-            }
-            "set_skin" => {
-                self.set_skin(&arg_str(args, 0)?);
-                Value::Null
-            }
-            "set_theme" => {
-                self.set_theme(&arg_str(args, 0)?);
-                Value::Null
-            }
             "toggle_mini_player" => {
                 self.shell.toggle_mini_player();
-                let s = self.get_state();
-                (self.emit)("state", s.clone());
-                s
-            }
-            "show_main_window" => {
-                if self.shell.mini_player_open() {
-                    self.shell.toggle_mini_player();
-                }
-                self.shell.show_main_window();
-                (self.emit)("state", self.get_state());
-                Value::Null
+                self.emit_state(false);
+                self.get_state()
             }
             "get_keybindings" => self.get_keybindings(),
             "set_keybinding" => {
@@ -367,65 +309,77 @@ impl Api {
             "solo_track" => self.solo_track(arg_i64(args, 0)? as u16, arg_bool(args, 1)),
             "check_for_update" => self.check_for_update(arg_bool(args, 0)),
             "install_update" => self.install_update(),
-            "close" => {
-                self.close();
+            _ => {
+                self.command(name, args)?;
                 Value::Null
             }
-            other => return Err(format!("Unknown backend method: {other}")),
         })
     }
 
+    /// The page calls that only act (no answer).
+    fn command(&self, name: &str, args: &[Value]) -> Result<(), String> {
+        match name {
+            "reveal_file" => self.reveal_file(arg_i64(args, 0)?),
+            "play_index" => self.play_index(arg_i64(args, 0)?),
+            "play_pause" => self.play_pause(),
+            "next_track" => self.next_track(),
+            "previous_track" => self.previous_track(),
+            "seek" => self.seek(arg_f64(args, 0)?),
+            "set_volume" => self.set_volume(arg_i64(args, 0)?),
+            "set_audio_mode" => self.set_audio_mode(arg_bool(args, 0)),
+            "set_key_method" => self.set_key_method(&arg_str(args, 0)?),
+            "set_shuffle" => self.inner.lock().unwrap().shuffle = arg_bool(args, 0),
+            "set_repeat" => self.inner.lock().unwrap().repeat = arg_bool(args, 0),
+            "set_skin" => self.set_skin(&arg_str(args, 0)?),
+            "set_theme" => self.set_theme(&arg_str(args, 0)?),
+            "show_main_window" => {
+                if self.shell.mini_player_open() {
+                    self.shell.toggle_mini_player();
+                }
+                self.shell.show_main_window();
+                self.emit_state(false);
+            }
+            "close" => self.close(),
+            other => return Err(format!("Unknown backend method: {other}")),
+        }
+        Ok(())
+    }
     // --- Queries -------------------------------------------------------------
 
+    /// Everything the page renders from, including every skin's definition.
     pub fn get_state(&self) -> Value {
-        let mut inner = self.inner.lock().unwrap();
-        let files: Vec<Value> = inner
-            .files
-            .clone()
-            .iter()
-            .map(|p| Self::file_entry(&mut inner, p))
-            .collect();
-        let playing = inner.engine.as_ref().is_some_and(|e| !e.is_finished());
-        json!({
-            "files": files,
-            "playlists": list_playlists(&self.config.playlists),
-            "playlist": inner.playlist,
-            "current": inner.current,
-            "now_playing": inner.now_playing,
-            "playing": playing,
-            "paused": playing && inner.engine.as_ref().is_some_and(Engine::paused),
-            "duration": inner.duration,
-            "volume": inner.volume,
-            "is_audio": inner.is_audio,
-            "shuffle": inner.shuffle,
-            "repeat": inner.repeat,
-            "skin": inner.skin,
-            "theme": inner.theme,
-            "skins": self.skins["skins"],
-            "tracks": inner.tracks,
-            "muted": sorted(&inner.muted),
-            "soloed": inner.soloed,
-            "wwm_range": [NOTE_MIN, NOTE_MAX],
-            "max_transpose": MAX_TRANSPOSE,
-            "mini_open": self.shell.mini_player_open(),
-            "update": inner.update,
-        })
+        let inner = self.inner.lock().unwrap();
+        let mut state = self.state_of(&inner, true);
+        state["skins"] = self.skins["skins"].clone();
+        state
     }
 
     pub fn get_clock(&self) -> Value {
-        let inner = self.inner.lock().unwrap();
-        clock_of(&inner)
+        clock_of(&self.inner.lock().unwrap())
     }
 
-    fn get_notes(&self) -> Value {
+    /// The playing song's visualizer notes as written, packed little-endian:
+    /// u32 count, i32 melodic shift, i32 drum shift, then per note f32 start[],
+    /// f32 end[], u16 track[], u8 note[], u8 is_drum[] (js/bridge.js decodes it).
+    /// ~10 bytes a note instead of ~36 as JSON - megabytes for dense songs.
+    pub fn notes_binary(&self) -> Vec<u8> {
         let inner = self.inner.lock().unwrap();
-        let (melodic, drums) = inner.shown_shifts;
+        let (melodic, drums) = shifts_of(&inner);
         let notes = inner
-            .shown_notes
+            .song
             .as_ref()
-            .map(|(_, n)| Value::Array(n.as_ref().clone()))
-            .unwrap_or(json!([]));
-        json!({"notes": notes, "melodic": melodic, "drums": drums})
+            .map(|s| s.notes.as_slice())
+            .unwrap_or(&[]);
+        let mut out = Vec::with_capacity(12 + notes.len() * 10);
+        out.extend((notes.len() as u32).to_le_bytes());
+        out.extend(melodic.to_le_bytes());
+        out.extend(drums.to_le_bytes());
+        out.extend(notes.iter().flat_map(|n| (n.start as f32).to_le_bytes()));
+        out.extend(notes.iter().flat_map(|n| (n.end as f32).to_le_bytes()));
+        out.extend(notes.iter().flat_map(|n| n.track.to_le_bytes()));
+        out.extend(notes.iter().map(|n| n.note));
+        out.extend(notes.iter().map(|n| n.is_drum as u8));
+        out
     }
 
     // --- Playlist ------------------------------------------------------------
@@ -443,35 +397,29 @@ impl Api {
             }
         }
         self.queue_analysis(&found);
-        let state = self.get_state();
         if !found.is_empty() {
-            (self.emit)("state", state.clone());
+            self.emit_state(true);
         }
-        state
+        self.get_state()
     }
 
     fn remove_file(&self, index: i64) -> Value {
         {
             let mut inner = self.inner.lock().unwrap();
-            if !(0..inner.files.len() as i64).contains(&index) {
-                drop(inner);
-                return self.get_state();
+            if (0..inner.files.len() as i64).contains(&index) {
+                if index == inner.now_playing {
+                    self.stop(&mut inner);
+                } else {
+                    inner.now_playing = index_after_removal(inner.now_playing, index);
+                }
+                inner.files.remove(index as usize);
+                inner.current = if index == inner.current {
+                    index.min(inner.files.len() as i64 - 1)
+                } else {
+                    index_after_removal(inner.current, index)
+                };
+                self.save_playlist_file(&inner);
             }
-            if index == inner.now_playing {
-                inner.engine = None;
-                inner.now_playing = -1;
-                reset_song_state(&mut inner);
-                (self.emit)("clock", clock_of(&inner));
-            } else {
-                inner.now_playing = index_after_removal(inner.now_playing, index);
-            }
-            inner.files.remove(index as usize);
-            inner.current = if index == inner.current {
-                index.min(inner.files.len() as i64 - 1)
-            } else {
-                index_after_removal(inner.current, index)
-            };
-            self.save_playlist_file(&inner);
         }
         self.get_state()
     }
@@ -507,12 +455,9 @@ impl Api {
     fn clear_playlist(&self) -> Value {
         {
             let mut inner = self.inner.lock().unwrap();
-            inner.engine = None;
+            self.stop(&mut inner);
             inner.files.clear();
             inner.current = -1;
-            inner.now_playing = -1;
-            reset_song_state(&mut inner);
-            (self.emit)("clock", clock_of(&inner));
             self.save_playlist_file(&inner);
         }
         self.get_state()
@@ -580,13 +525,10 @@ impl Api {
             .collect();
         {
             let mut inner = self.inner.lock().unwrap();
-            inner.engine = None;
+            self.stop(&mut inner);
             inner.playlist = name.to_string();
             inner.current = if files.is_empty() { -1 } else { 0 };
             inner.files = files.clone();
-            inner.now_playing = -1;
-            reset_song_state(&mut inner);
-            (self.emit)("clock", clock_of(&inner));
         }
         self.queue_analysis(&files);
     }
@@ -612,19 +554,18 @@ impl Api {
         let mut inner = self.inner.lock().unwrap();
         if (0..inner.files.len() as i64).contains(&index) {
             change_song(&mut inner, index);
-            self.start(&mut inner, 0.0, false, false);
+            self.start(&mut inner, 0.0, false);
         }
     }
 
     fn play_pause(&self) {
         let mut inner = self.inner.lock().unwrap();
-        if let Some(engine) = inner.engine.as_ref().filter(|e| !e.is_finished()) {
-            engine.toggle_pause();
+        if inner.playing() {
+            inner.engine.as_ref().unwrap().toggle_pause();
             (self.emit)("clock", clock_of(&inner));
-            drop(inner);
-            (self.emit)("state", self.get_state());
+            (self.emit)("state", self.state_of(&inner, false));
         } else if !inner.files.is_empty() {
-            self.start(&mut inner, 0.0, false, false);
+            self.start(&mut inner, 0.0, false);
         }
     }
 
@@ -639,7 +580,7 @@ impl Api {
             random,
         ) {
             change_song(&mut inner, index as i64);
-            self.start(&mut inner, 0.0, false, false);
+            self.start(&mut inner, 0.0, false);
         }
     }
 
@@ -656,22 +597,18 @@ impl Api {
             return;
         };
         change_song(&mut inner, index);
-        self.start(&mut inner, 0.0, false, false);
+        self.start(&mut inner, 0.0, false);
     }
 
+    /// Jump within the playing song (a live engine command), or start the selected one there.
     fn seek(&self, seconds: f64) {
         let mut inner = self.inner.lock().unwrap();
-        if !inner.files.is_empty() && inner.current != -1 {
-            self.restart_at(&mut inner, seconds.max(0.0));
+        if inner.playing() && inner.now_playing == inner.current {
+            inner.engine.as_ref().unwrap().seek(seconds.max(0.0));
+            (self.emit)("clock", clock_of(&inner));
+        } else if !inner.files.is_empty() && inner.current != -1 {
+            self.start(&mut inner, seconds.max(0.0), false);
         }
-    }
-
-    fn restart_at(&self, inner: &mut Inner, position: f64) {
-        let paused = inner
-            .engine
-            .as_ref()
-            .is_some_and(|e| !e.is_finished() && e.paused());
-        self.start(inner, position, paused, false);
     }
 
     // --- Transpose -----------------------------------------------------------
@@ -699,14 +636,13 @@ impl Api {
             } else {
                 inner.transpose.remove(&path);
             }
-            if index == inner.now_playing && inner.engine.as_ref().is_some_and(|e| !e.is_finished())
-            {
-                let position = inner.engine.as_ref().unwrap().position();
-                self.restart_at(&mut inner, position);
+            if index == inner.now_playing && inner.playing() {
+                inner.engine.as_ref().unwrap().set_transpose(shift as i32);
+                self.emit_shifts(&inner);
             }
-            Self::file_entry(&mut inner, &path)
+            file_entry(&inner, &path)
         };
-        (self.emit)("details", entry);
+        (self.emit)("details", json!([entry]));
         self.get_state()
     }
 
@@ -738,38 +674,63 @@ impl Api {
     fn set_volume(&self, volume: i64) {
         let mut inner = self.inner.lock().unwrap();
         inner.volume = volume.clamp(0, 127);
-        if let Some(engine) = &inner.engine {
-            engine.set_volume(inner.volume as u8);
+        if let Some(synth) = &inner.synth {
+            synth.set_volume(inner.volume as u8);
         }
     }
 
+    /// Switch Audio/WWM - the playing song switches over live, at the same spot.
     fn set_audio_mode(&self, is_audio: bool) {
         {
             let mut inner = self.inner.lock().unwrap();
-            let changed = inner.is_audio != is_audio;
-            inner.is_audio = is_audio;
-            // The playing song switches over at the same spot (keeping a pause).
-            if changed
-                && inner.engine.as_ref().is_some_and(|e| !e.is_finished())
-                && inner.now_playing == inner.current
-            {
-                let position = inner.engine.as_ref().unwrap().position();
-                self.restart_at(&mut inner, position);
+            if inner.is_audio != is_audio {
+                inner.is_audio = is_audio;
+                self.switch_output(&mut inner);
             }
         }
-        (self.emit)("state", self.get_state());
+        self.emit_state(false);
+    }
+
+    /// How WWM keys reach the game: "post" (PostMessage to its window) or
+    /// "send" (SendInput: real keyboard input to whatever has focus).
+    fn set_key_method(&self, name: &str) {
+        {
+            let mut inner = self.inner.lock().unwrap();
+            let method = KeyMethod::from_name(name);
+            if inner.key_method != method {
+                inner.key_method = method;
+                if !inner.is_audio {
+                    self.switch_output(&mut inner);
+                }
+            }
+        }
+        self.emit_state(false);
+    }
+
+    /// Give the playing engine the output for the current mode.
+    fn switch_output(&self, inner: &mut Inner) {
+        if !inner.playing() || inner.now_playing != inner.current {
+            return;
+        }
+        match self.output(inner) {
+            Ok(output) => {
+                inner.engine.as_ref().unwrap().set_output(output);
+                self.emit_shifts(inner); // drum shifts differ between modes
+            }
+            Err(message) => {
+                self.stop(inner);
+                (self.emit)("error", json!({"message": message}));
+            }
+        }
     }
 
     fn set_skin(&self, name: &str) {
-        {
-            let mut inner = self.inner.lock().unwrap();
-            inner.skin = if self.skins["skins"].get(name).is_some() {
-                name.into()
-            } else {
-                self.skins["default"].as_str().unwrap_or("default").into()
-            };
-        }
-        (self.emit)("state", self.get_state());
+        self.inner.lock().unwrap().skin = if self.skins["skins"].get(name).is_some() {
+            name.into()
+        } else {
+            self.skins["default"].as_str().unwrap_or("default").into()
+        };
+        self.emit_state(false);
     }
 
     fn set_theme(&self, name: &str) {
@@ -778,7 +739,7 @@ impl Api {
         } else {
             "dark".into()
         };
-        (self.emit)("state", self.get_state());
+        self.emit_state(false);
     }
 
     // --- Keybindings ---------------------------------------------------------
@@ -847,8 +808,8 @@ impl Api {
         let mut inner = self.inner.lock().unwrap();
         let loaded: HashSet<u16> = inner.tracks.iter().map(|t| t.index).collect();
         if soloed && !loaded.contains(&track) {
-            return apply_mute(&inner);
-        } // e.g. the previous song's panel
+            return apply_mute(&inner); // e.g. the previous song's panel
+        }
         inner.soloed = soloed.then_some(track);
         inner.muted = if soloed {
             loaded.into_iter().filter(|&t| t != track).collect()
@@ -947,6 +908,7 @@ impl Api {
         let saved = Settings {
             volume: inner.volume,
             is_audio_mode: inner.is_audio,
+            key_method: inner.key_method.name().into(),
             playlist: inner.files.clone(),
             current_index: inner.current,
             theme: inner.theme.clone(),
@@ -960,19 +922,36 @@ impl Api {
 
     // --- Internals -----------------------------------------------------------
 
-    fn file_entry(inner: &mut Inner, path: &str) -> Value {
-        let (artist, title) = track_info(path);
-        let shift = *inner.transpose.get(path).unwrap_or(&0) as i32;
-        let analysis = inner.analyses.get(path).cloned().flatten();
-        let in_range = analysis.as_ref().map(|a| {
-            *inner
-                .in_range
-                .entry((path.to_string(), shift))
-                .or_insert_with(|| a.playable_fraction(shift))
+    /// The state the page renders, without the skins (they never change while
+    /// running: get_state sends them once). `with_files` adds the song list,
+    /// which events only carry when it changed - not on every play/pause.
+    fn state_of(&self, inner: &Inner, with_files: bool) -> Value {
+        let playing = inner.playing();
+        let mut state = json!({
+            "playlists": list_playlists(&self.config.playlists), "playlist": inner.playlist,
+            "current": inner.current, "now_playing": inner.now_playing, "playing": playing,
+            "paused": playing && inner.engine.as_ref().is_some_and(Engine::paused),
+            "duration": inner.song.as_ref().map_or(0.0, |s| s.duration),
+            "volume": inner.volume, "is_audio": inner.is_audio, "key_method": inner.key_method.name(),
+            "shuffle": inner.shuffle, "repeat": inner.repeat, "skin": inner.skin, "theme": inner.theme,
+            "tracks": inner.tracks, "muted": sorted(&inner.muted), "soloed": inner.soloed,
+            "wwm_range": [NOTE_MIN, NOTE_MAX], "max_transpose": MAX_TRANSPOSE,
+            "mini_open": self.shell.mini_player_open(), "update": inner.update,
         });
-        json!({"path": path, "title": title, "artist": artist, "transpose": shift,
-               "duration": analysis.as_ref().map(|a| a.duration), "tracks": analysis.as_ref().map(|a| a.track_count),
-               "in_range": in_range})
+        if with_files {
+            state["files"] = inner.files.iter().map(|p| file_entry(inner, p)).collect();
+        }
+        state
+    }
+
+    fn emit_state(&self, with_files: bool) {
+        let state = self.state_of(&self.inner.lock().unwrap(), with_files);
+        (self.emit)("state", state);
+    }
+
+    fn emit_shifts(&self, inner: &Inner) {
+        let (melodic, drums) = shifts_of(inner);
+        (self.emit)("notes_shift", json!({"melodic": melodic, "drums": drums}));
     }
 
     fn queue_analysis(&self, paths: &[String]) {
@@ -981,24 +960,52 @@ impl Api {
         }
     }
 
-    /// Analyze one song (outside the lock) and push its details to the page.
-    fn analyze(&self, path: &str) {
-        if self.inner.lock().unwrap().analyses.contains_key(path) {
+    /// Analyze songs not known yet - in parallel - and push their details in one event.
+    fn analyze_batch(&self, paths: Vec<String>) {
+        let todo: Vec<String> = {
+            let inner = self.inner.lock().unwrap();
+            let mut seen = HashSet::new();
+            paths
+                .into_iter()
+                .filter(|p| !inner.analyses.contains_key(p) && seen.insert(p.clone()))
+                .collect()
+        };
+        if todo.is_empty() {
             return;
         }
-        self.analysis(path);
-        let entry = Self::file_entry(&mut self.inner.lock().unwrap(), path);
-        (self.emit)("details", entry);
+        let threads = std::thread::available_parallelism()
+            .map_or(4, |n| n.get())
+            .min(todo.len());
+        let results: Vec<(String, Option<Arc<Analysis>>)> = std::thread::scope(|scope| {
+            todo.chunks(todo.len().div_ceil(threads))
+                .map(|chunk| {
+                    scope.spawn(move || {
+                        chunk
+                            .iter()
+                            .map(|p| (p.clone(), analyze_file(p)))
+                            .collect::<Vec<_>>()
+                    })
+                })
+                .collect::<Vec<_>>()
+                .into_iter()
+                .flat_map(|handle| handle.join().unwrap_or_default())
+                .collect()
+        });
+        let entries: Vec<Value> = {
+            let mut inner = self.inner.lock().unwrap();
+            for (path, analysis) in results {
+                inner.analyses.insert(path, analysis);
+            }
+            todo.iter().map(|p| file_entry(&inner, p)).collect()
+        };
+        (self.emit)("details", Value::Array(entries));
     }
 
     fn analysis(&self, path: &str) -> Option<Arc<Analysis>> {
         if let Some(known) = self.inner.lock().unwrap().analyses.get(path) {
             return known.clone();
         }
-        let analysis = std::fs::read(path)
-            .ok()
-            .and_then(|b| midi::parse(&b).ok())
-            .map(|s| Arc::new(Analysis::of(&s)));
+        let analysis = analyze_file(path);
         self.inner
             .lock()
             .unwrap()
@@ -1007,31 +1014,8 @@ impl Api {
         analysis
     }
 
-    /// Parse a song, keeping the last few for instant seek/transpose restarts.
-    fn song(inner: &mut Inner, path: &str) -> Result<Arc<Song>, String> {
-        let modified = std::fs::metadata(path)
-            .and_then(|m| m.modified())
-            .map_err(|e| format!("Failed to load MIDI file.\n{e}"))?;
-        if let Some((_, _, song)) = inner
-            .songs
-            .iter()
-            .find(|(p, m, _)| p == path && *m == modified)
-        {
-            return Ok(song.clone());
-        }
-        let bytes = std::fs::read(path).map_err(|e| format!("Failed to load MIDI file.\n{e}"))?;
-        let song =
-            Arc::new(midi::parse(&bytes).map_err(|e| format!("Failed to load MIDI file.\n{e}"))?);
-        inner.songs.retain(|(p, _, _)| p != path);
-        inner
-            .songs
-            .insert(0, (path.to_string(), modified, song.clone()));
-        inner.songs.truncate(PARSED_SONGS_KEPT);
-        Ok(song)
-    }
-
-    /// (Re)start the selected song at offset.
-    fn start(&self, inner: &mut Inner, offset: f64, paused: bool, skipping: bool) {
+    /// Start the selected song at offset (a new engine: songs never share one).
+    fn start(&self, inner: &mut Inner, offset: f64, skipping: bool) {
         if !skipping {
             inner.failed.clear();
         }
@@ -1039,8 +1023,11 @@ impl Api {
         let Some(path) = inner.files.get(inner.current.max(0) as usize).cloned() else {
             return;
         };
-        let song = match Self::song(inner, &path) {
-            Ok(song) if !song.notes.is_empty() => song,
+        let song = match std::fs::read(&path)
+            .map_err(|e| e.to_string())
+            .and_then(|b| midi::parse(&b))
+        {
+            Ok(song) if !song.notes.is_empty() => Arc::new(song),
             Ok(_) => {
                 return self.skip_unplayable(
                     inner,
@@ -1048,96 +1035,80 @@ impl Api {
                     "This MIDI file has no notes to play.".into(),
                 )
             }
-            Err(e) => return self.skip_unplayable(inner, &path, e),
+            Err(e) => {
+                return self.skip_unplayable(
+                    inner,
+                    &path,
+                    format!("Failed to load MIDI file.\n{e}"),
+                )
+            }
         };
-        let transpose = *inner.transpose.get(&path).unwrap_or(&0) as i32;
         let output = match self.output(inner) {
             Ok(output) => output,
             Err(message) => {
-                inner.now_playing = -1;
-                inner.shown_notes = None; // the page clears its visualizer on errors
+                self.stop(inner);
                 (self.emit)("error", json!({"message": message}));
-                (self.emit)("clock", json!({"position": 0.0, "playing": false}));
                 return;
             }
         };
         inner.generation += 1;
         let (generation, events) = (inner.generation, self.engine_events.clone());
-        let engine = Engine::start(
+        inner.engine = Some(Engine::start(
             song.clone(),
             output,
             Options {
                 offset,
-                transpose,
-                paused,
-                volume: inner.volume as u8,
+                transpose: inner.transpose_of(&path),
+                paused: false,
                 muted: inner.muted.clone(),
             },
             move |event| {
                 let _ = events.send((generation, event));
             },
-        );
-        inner.engine = Some(engine);
+        ));
         inner.now_playing = inner.current;
-        inner.duration = song.duration;
         inner.tracks = song.track_summaries();
+        inner.song = Some(song.clone());
         (self.emit)("duration", json!({"seconds": song.duration}));
-        (self.emit)("clock", json!({"position": offset, "playing": false}));
-        self.show_notes(
-            inner,
-            &path,
-            &song,
-            transpose_shifts(transpose, inner.is_audio),
-        );
+        (self.emit)("clock", clock_of(inner));
+        let (melodic, drums) = shifts_of(inner);
+        // The page fetches the notes themselves (binary) when it gets this.
+        (self.emit)("notes", json!({"melodic": melodic, "drums": drums}));
         (self.emit)(
             "tracks",
             json!({"tracks": inner.tracks, "muted": sorted(&inner.muted), "soloed": inner.soloed}),
         );
-        let files: Vec<String> = inner.files.clone();
-        let entries: Vec<Value> = files.iter().map(|p| Self::file_entry(inner, p)).collect();
-        (self.emit)("state", self.state_from(inner, entries));
+        (self.emit)("state", self.state_of(inner, false));
     }
 
-    /// Send the visualizer a song's notes once; restarts of it send only changed shifts.
-    fn show_notes(&self, inner: &mut Inner, path: &str, song: &Song, shifts: (i32, i32)) {
-        let (melodic, drums) = shifts;
-        if inner.shown_notes.as_ref().is_some_and(|(p, _)| p == path) {
-            if inner.shown_shifts != shifts {
-                inner.shown_shifts = shifts;
-                (self.emit)("notes_shift", json!({"melodic": melodic, "drums": drums}));
-            }
-            return;
-        }
-        let notes: Vec<Value> = song
-            .notes
-            .iter()
-            .map(|n| json!([n.start, n.end, n.note, n.track, n.is_drum]))
-            .collect();
-        (self.emit)(
-            "notes",
-            json!({"notes": notes, "melodic": melodic, "drums": drums}),
-        );
-        inner.shown_notes = Some((path.to_string(), Arc::new(notes)));
-        inner.shown_shifts = shifts;
+    /// Stop playback and forget the song (the page clears its visualizer).
+    fn stop(&self, inner: &mut Inner) {
+        inner.engine = None;
+        inner.now_playing = -1;
+        inner.song = None;
+        inner.tracks.clear();
+        inner.muted.clear();
+        inner.soloed = None;
+        (self.emit)("clock", clock_of(inner));
     }
 
     fn output(&self, inner: &mut Inner) -> Result<Output, String> {
         if !inner.is_audio {
-            return (self.keys)(&inner.keybindings).map(Output::Wwm);
+            return (self.keys)(&inner.keybindings, inner.key_method).map(Output::Wwm);
         }
         if inner.synth.is_none() {
             (self.emit)("status", json!({"message": "Loading SoundFont..."}));
-            inner.synth = Some((self.synth_factory)()?);
+            let synth = (self.synth_factory)()?;
+            synth.set_volume(inner.volume as u8);
+            inner.synth = Some(synth);
         }
         Ok(Output::Audio(inner.synth.clone().unwrap()))
     }
 
     /// Report an unplayable song and move on, stopping once every song in the run failed.
     fn skip_unplayable(&self, inner: &mut Inner, path: &str, message: String) {
-        inner.now_playing = -1;
-        inner.shown_notes = None;
+        self.stop(inner);
         (self.emit)("error", json!({"message": message}));
-        (self.emit)("clock", json!({"position": 0.0, "playing": false}));
         inner.failed.insert(path.to_string());
         let random = next_random(inner);
         match next_track_index(
@@ -1149,65 +1120,77 @@ impl Api {
         ) {
             Some(index) if !inner.failed.contains(&inner.files[index]) => {
                 change_song(inner, index as i64);
-                self.start(inner, 0.0, false, true);
+                self.start(inner, 0.0, true);
             }
-            _ => {
-                let files: Vec<String> = inner.files.clone();
-                let entries: Vec<Value> =
-                    files.iter().map(|p| Self::file_entry(inner, p)).collect();
-                (self.emit)("state", self.state_from(inner, entries));
-            }
+            _ => (self.emit)("state", self.state_of(inner, false)),
         }
     }
 
     fn on_engine_event(&self, generation: u64, event: EngineEvent) {
         let mut inner = self.inner.lock().unwrap();
         if generation != inner.generation {
-            return;
-        } // a replaced engine
-        match event {
-            EngineEvent::ClockStarted(position) => {
-                let playing = inner.engine.as_ref().is_some_and(|e| !e.paused());
-                (self.emit)("clock", json!({"position": position, "playing": playing}));
+            return; // a replaced engine
+        }
+        let EngineEvent::Ended = event;
+        let random = next_random(&mut inner);
+        match next_track_index(
+            inner.current,
+            inner.files.len(),
+            inner.shuffle,
+            inner.repeat,
+            random,
+        ) {
+            Some(index) => {
+                change_song(&mut inner, index as i64);
+                self.start(&mut inner, 0.0, false);
             }
-            EngineEvent::Ended => {
-                let random = next_random(&mut inner);
-                match next_track_index(
-                    inner.current,
-                    inner.files.len(),
-                    inner.shuffle,
-                    inner.repeat,
-                    random,
-                ) {
-                    Some(index) => {
-                        change_song(&mut inner, index as i64);
-                        self.start(&mut inner, 0.0, false, false);
-                    }
-                    None => {
-                        inner.engine = None;
-                        inner.now_playing = -1;
-                        (self.emit)("clock", clock_of(&inner));
-                        drop(inner);
-                        (self.emit)("state", self.get_state());
-                    }
-                }
+            None => {
+                inner.engine = None;
+                inner.now_playing = -1;
+                (self.emit)("clock", clock_of(&inner));
+                (self.emit)("state", self.state_of(&inner, false));
             }
         }
     }
+}
 
-    /// get_state() for callers already holding the lock.
-    fn state_from(&self, inner: &Inner, files: Vec<Value>) -> Value {
-        let playing = inner.engine.as_ref().is_some_and(|e| !e.is_finished());
-        json!({
-            "files": files, "playlists": list_playlists(&self.config.playlists), "playlist": inner.playlist,
-            "current": inner.current, "now_playing": inner.now_playing, "playing": playing,
-            "paused": playing && inner.engine.as_ref().is_some_and(Engine::paused), "duration": inner.duration,
-            "volume": inner.volume, "is_audio": inner.is_audio, "shuffle": inner.shuffle, "repeat": inner.repeat,
-            "skin": inner.skin, "theme": inner.theme, "skins": self.skins["skins"], "tracks": inner.tracks,
-            "muted": sorted(&inner.muted), "soloed": inner.soloed, "wwm_range": [NOTE_MIN, NOTE_MAX],
-            "max_transpose": MAX_TRANSPOSE, "mini_open": self.shell.mini_player_open(), "update": inner.update,
-        })
+fn analysis_worker(queue: Receiver<String>, api: std::sync::Weak<Api>) {
+    while let Ok(first) = queue.recv() {
+        let mut batch = vec![first];
+        while batch.len() < ANALYSIS_BATCH {
+            match queue.try_recv() {
+                Ok(path) => batch.push(path),
+                Err(_) => break,
+            }
+        }
+        let Some(api) = api.upgrade() else { break };
+        api.analyze_batch(batch);
     }
+}
+
+fn analyze_file(path: &str) -> Option<Arc<Analysis>> {
+    std::fs::read(path)
+        .ok()
+        .and_then(|b| midi::parse(&b).ok())
+        .map(|s| Arc::new(Analysis::of(&s)))
+}
+
+fn file_entry(inner: &Inner, path: &str) -> Value {
+    let (artist, title) = track_info(path);
+    let shift = inner.transpose_of(path);
+    let analysis = inner.analyses.get(path).cloned().flatten();
+    json!({"path": path, "title": title, "artist": artist, "transpose": shift,
+           "duration": analysis.as_ref().map(|a| a.duration),
+           "tracks": analysis.as_ref().map(|a| a.track_count),
+           "in_range": analysis.as_ref().map(|a| a.playable_fraction(shift))})
+}
+
+fn shifts_of(inner: &Inner) -> (i32, i32) {
+    let path = inner
+        .files
+        .get(inner.now_playing.max(0) as usize)
+        .filter(|_| inner.now_playing >= 0);
+    transpose_shifts(path.map_or(0, |p| inner.transpose_of(p)), inner.is_audio)
 }
 
 fn clock_of(inner: &Inner) -> Value {
@@ -1237,14 +1220,6 @@ fn change_song(inner: &mut Inner, index: i64) {
         inner.soloed = None;
     }
     inner.current = index;
-}
-
-fn reset_song_state(inner: &mut Inner) {
-    inner.duration = 0.0;
-    inner.tracks.clear();
-    inner.muted.clear();
-    inner.soloed = None;
-    inner.shown_notes = None; // the page clears its visualizer here too
 }
 
 fn next_random(inner: &mut Inner) -> u64 {

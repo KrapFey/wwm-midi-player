@@ -9,6 +9,8 @@ use std::sync::{Arc, Mutex};
 
 /// Voices before the oldest are cut: dense songs/layered SoundFonts need many.
 const MAX_POLYPHONY: usize = 256;
+/// rustysynth's default master volume: headroom so dense chords don't clip.
+const MASTER_VOLUME: f32 = 0.5;
 
 pub struct Audio {
     synth: Arc<Mutex<Synthesizer>>,
@@ -91,5 +93,14 @@ impl Synth for Audio {
     }
     fn all_notes_off(&self) {
         self.synth.lock().unwrap().note_off_all(false);
+    }
+    /// The synth's own master volume: squared, like the CC7 curve the slider
+    /// used to drive (0.5 at full is rustysynth's default headroom).
+    fn set_volume(&self, volume: u8) {
+        let fraction = volume.min(127) as f32 / 127.0;
+        self.synth
+            .lock()
+            .unwrap()
+            .set_master_volume(MASTER_VOLUME * fraction * fraction);
     }
 }

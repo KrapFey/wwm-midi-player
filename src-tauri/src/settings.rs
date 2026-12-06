@@ -10,6 +10,8 @@ use std::path::Path;
 pub struct Settings {
     pub volume: i64,
     pub is_audio_mode: bool,
+    /// How WWM keys reach the game: "post" (PostMessage) or "send" (SendInput).
+    pub key_method: String,
     pub playlist: Vec<String>,
     pub current_index: i64,
     pub theme: String,
@@ -23,6 +25,7 @@ impl Default for Settings {
         Self {
             volume: 100,
             is_audio_mode: false,
+            key_method: "post".into(),
             playlist: Vec::new(),
             current_index: -1,
             theme: "dark".into(),
@@ -60,6 +63,7 @@ pub fn load(path: &Path) -> Settings {
             .get("is_audio_mode")
             .and_then(Value::as_bool)
             .unwrap_or(defaults.is_audio_mode),
+        key_method: string(&data, "key_method").unwrap_or(defaults.key_method),
         playlist: data
             .get("playlist")
             .and_then(Value::as_array)
@@ -93,7 +97,7 @@ pub fn load(path: &Path) -> Settings {
 
 pub fn save(settings: &Settings, path: &Path) -> std::io::Result<()> {
     let text = serde_json::to_string_pretty(&json!({
-        "volume": settings.volume, "is_audio_mode": settings.is_audio_mode,
+        "volume": settings.volume, "is_audio_mode": settings.is_audio_mode, "key_method": settings.key_method,
         "playlist": settings.playlist, "current_index": settings.current_index,
         "theme": settings.theme, "skin": settings.skin, "transpose": settings.transpose,
         "active_playlist": settings.active_playlist,

@@ -50,6 +50,7 @@ impl Synth for FakeSynth {
     fn control(&self, _: u8, _: u8, _: u8) {}
     fn program(&self, _: u8, _: u8) {}
     fn all_notes_off(&self) {}
+    fn set_volume(&self, _: u8) {}
 }
 
 struct FakeKeys(Arc<Mutex<Vec<Vec<i32>>>>);
@@ -97,7 +98,7 @@ fn harness_with(dir: tempfile::TempDir, audio: bool) -> Harness {
             playlists: dir.path().join("lib"),
             can_self_install: false,
         },
-        Arc::new(move |_| Ok(Box::new(FakeKeys(k.clone())) as Box<dyn KeyOutput>)),
+        Arc::new(move |_, _| Ok(Box::new(FakeKeys(k.clone())) as Box<dyn KeyOutput>)),
         Arc::new(move || Ok(s.clone() as Arc<dyn Synth>)),
     );
     Harness {
@@ -404,7 +405,32 @@ fn notes_are_sent_once_per_song_and_restarts_send_only_shifts() {
         .map(|(_, p)| p.clone())
         .collect();
     assert_eq!(shifts, vec![json!({"melodic": 3, "drums": 0})]);
-    assert_eq!(h.call("get_notes", json!([]))["notes"][0][2], 60);
+    // Binary notes: u32 count, i32 melodic, i32 drums, f32 starts, f32 ends, u16 tracks, u8 notes...
+    let bytes = h.api.notes_binary();
+    let count = u32::from_le_bytes(bytes[0..4].try_into().unwrap()) as usize;
+    assert_eq!(
+        (count, i32::from_le_bytes(bytes[4..8].try_into().unwrap())),
+        (40, 3)
+    );
+    assert_eq!(bytes[12 + count * 10], 60); // first note, as written
+}
+
+#[test]
+fn details_come_in_batches_state_events_stay_small_and_key_method_persists() {
+    let h = harness();
+    let files: Vec<String> = (0..3).map(|i| song(&h.path(&format!("{i}.mid")), &[&[60]])).collect();
+    h.add(&files);
+    wait(|| h.count("details") >= 1);
+    let details = h.events.lock().unwrap().iter().find(|(n, _)| n == "details").unwrap().1.clone();
+    assert_eq!(details.as_array().map(Vec::len), Some(3)); // one event for the whole folder
+    h.call("set_skin", json!(["cyberpunk"]));
+    let state = h.events.lock().unwrap().iter().rev().find(|(n, _)| n == "state").unwrap().1.clone();
+    assert!(state.get("skins").is_none() && state.get("files").is_none()); // nothing unchanged resent
+    assert_eq!(state["skin"], "cyberpunk");
+    h.call("set_key_method", json!(["send"]));
+    assert_eq!(h.state()["key_method"], "send");
+    h.call("close", json!([]));
+    assert_eq!(settings::load(&h.path("settings.json")).key_method, "send");
 }
 
 #[test]

@@ -30,7 +30,7 @@ function onEvent(name, payload) {
   if (!state) return;
   if (name === "state") {
     const skinChanged = payload.skin !== state.skin || payload.theme !== state.theme;
-    state = payload;
+    state = { ...state, ...payload };  // events leave out unchanged parts (e.g. the song list)
     if (skinChanged) applySkin(state);
     render();
   } else if (name === "duration") {

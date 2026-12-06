@@ -109,6 +109,13 @@ impl Shell for TauriShell {
     }
 }
 
+/// The visualizer's notes for the playing song, as raw bytes (an ArrayBuffer
+/// in JS; see Api::notes_binary) - no JSON for what can be megabytes.
+#[tauri::command]
+fn notes(api: State<'_, Arc<Api>>) -> tauri::ipc::Response {
+    tauri::ipc::Response::new(api.notes_binary())
+}
+
 /// The JS bridge's single entry point: api.<name>(...args) on the page.
 #[tauri::command]
 async fn call(name: String, args: Vec<Value>, api: State<'_, Arc<Api>>) -> Result<Value, String> {
@@ -161,9 +168,20 @@ fn main() {
     }
 
     tauri::Builder::default()
+        // One player at a time: a second launch focuses the first (two would
+        // both send keys to the game).
+        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+            if let Some(main) = app.get_webview_window("main") {
+                let _ = main.unminimize();
+                let _ = main.show();
+                let _ = main.set_focus();
+            }
+        }))
+        // Remembers each window's size and position (the mini player's too).
+        .plugin(tauri_plugin_window_state::Builder::default().build())
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_global_shortcut::Builder::new().build())
-        .invoke_handler(tauri::generate_handler![call])
+        .invoke_handler(tauri::generate_handler![call, notes])
         .setup(move |app| {
             let handle = app.handle().clone();
             let emitter = handle.clone();
@@ -175,8 +193,8 @@ fn main() {
                     app: handle.clone(),
                 }),
                 config,
-                Arc::new(|bindings| {
-                    GameKeys::new(bindings).map(|k| Box::new(k) as Box<dyn KeyOutput>)
+                Arc::new(|bindings, method| {
+                    GameKeys::new(bindings, method).map(|k| Box::new(k) as Box<dyn KeyOutput>)
                 }),
                 Arc::new(move || {
                     let soundfont = load_soundfont()?;
@@ -217,7 +235,16 @@ fn main() {
         .on_window_event(|window, event| {
             let api = window.state::<Arc<Api>>().inner().clone();
             match (window.label(), event) {
+                // Files dragged from Explorer: the page shows its "drop to add"
+                // overlay from these (native file drop hides drags from the DOM).
+                ("main", WindowEvent::DragDrop(DragDropEvent::Enter { .. })) => {
+                    let _ = window.emit("app", ("drag", serde_json::json!({"active": true})));
+                }
+                ("main", WindowEvent::DragDrop(DragDropEvent::Leave)) => {
+                    let _ = window.emit("app", ("drag", serde_json::json!({"active": false})));
+                }
                 ("main", WindowEvent::DragDrop(DragDropEvent::Drop { paths, .. })) => {
+                    let _ = window.emit("app", ("drag", serde_json::json!({"active": false})));
                     let paths: Vec<String> = paths
                         .iter()
                         .map(|p| p.to_string_lossy().into_owned())

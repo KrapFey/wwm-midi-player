@@ -35,7 +35,6 @@ let menuIndex = -1;
 let lastSecond = -1;
 let lastTelemetry = -Infinity;  // so the first frame fills the HUD readouts
 let toastTimer = 0;
-let songsRenderQueued = false;
 let renderedSongsKey = null;  // the search + song paths the list's rows were built for
 let suppressClick = false;  // set for the click that ends a song drag
 let keyBindings = null;
@@ -49,8 +48,9 @@ const focusIndex = () => (state.now_playing >= 0 ? state.now_playing : state.cur
 const focusFile = () => state.files[focusIndex()];
 const position = () => clock.position(state.duration);
 
+/** Apply a full state (from a call) or a partial one (events leave out unchanged parts). */
 function applyState(next) {
-  state = next;
+  state = { ...state, ...next };
   if (selected < 0 || selected >= state.files.length || state.now_playing >= 0) selected = state.current;
   render();
 }
@@ -72,16 +72,7 @@ function render() {
   renderTracks();
   renderSongTools();
   visualizer.setRange(state.is_audio ? null : state.wwm_range);
-}
-
-/** Coalesce bursts of per-song "details" events into one list render per frame. */
-function queueRenderSongs() {
-  if (songsRenderQueued) return;
-  songsRenderQueued = true;
-  requestAnimationFrame(() => {
-    songsRenderQueued = false;
-    renderSongs();
-  });
+  $("key-method").value = state.key_method ?? "post";
 }
 
 function rangeClass(fraction) {
@@ -316,9 +307,10 @@ function onEvent(name, payload) {
       break;
     }
     case "details": {
-      const index = state.files.findIndex((file) => file.path === payload.path);
-      if (index >= 0) state.files[index] = payload;
-      queueRenderSongs();
+      // A batch of analyzed songs (or one changed transpose).
+      const byPath = new Map(payload.map((file) => [file.path, file]));
+      state.files = state.files.map((file) => byPath.get(file.path) ?? file);
+      renderSongs();
       renderSongTools();
       break;
     }
@@ -330,8 +322,7 @@ function onEvent(name, payload) {
       clock.set(payload);
       break;
     case "notes":
-      visualizer.load(payload.notes, payload);
-      lastTelemetry = -Infinity;  // refresh the HUD readouts on the next frame
+      loadNotes();  // a new song: fetch its notes (binary, they can be megabytes)
       break;
     case "notes_shift":
       visualizer.setShift(payload);
@@ -359,7 +350,16 @@ function onEvent(name, payload) {
       state.update = payload;
       renderUpdate();
       break;
+    case "drag":  // files from Explorer over the window (the backend sees those drags, not the page)
+      $("drop-overlay").classList.toggle("hidden", !payload.active);
+      break;
   }
+}
+
+async function loadNotes() {
+  const shown = await api.get_notes();
+  visualizer.load(shown.notes, shown);
+  lastTelemetry = -Infinity;  // refresh the HUD readouts on the next frame
 }
 
 // ---- Frame loop -----------------------------------------------------------
@@ -470,33 +470,6 @@ function bindSongList() {
   };
   window.addEventListener("pointerup", endDrag);
   window.addEventListener("pointercancel", () => { drag?.item.classList.remove("dragging"); drag = null; clearMarkers(); });
-}
-
-/** Show the "drop to add" overlay while files from Explorer are dragged over the window. */
-function bindFileDrop() {
-  let depth = 0;
-  const isFileDrag = (event) => event.dataTransfer.types.includes("Files");
-  window.addEventListener("dragenter", (event) => {
-    if (!isFileDrag(event)) return;
-    depth += 1;
-    $("drop-overlay").classList.remove("hidden");
-  });
-  window.addEventListener("dragleave", (event) => {
-    if (!isFileDrag(event)) return;
-    depth = Math.max(0, depth - 1);
-    if (!depth) $("drop-overlay").classList.add("hidden");
-  });
-  window.addEventListener("dragover", (event) => {
-    if (isFileDrag(event)) event.preventDefault();
-  });
-  // Python (web_app.py) receives the drop with full file paths and pushes the
-  // new playlist as a "state" event; this only hides the overlay.
-  window.addEventListener("drop", (event) => {
-    if (!isFileDrag(event)) return;
-    event.preventDefault();
-    depth = 0;
-    $("drop-overlay").classList.add("hidden");
-  });
 }
 
 // ---- Keybinding editor ----------------------------------------------------
@@ -622,7 +595,6 @@ function bindUi() {
   }
   $("search").addEventListener("input", renderSongs);
   bindSongList();
-  bindFileDrop();
   $("add-files").addEventListener("click", addFiles);
   $("playlist-select").addEventListener("change", (event) => switchPlaylist(event.target.value));
   $("load-playlist").addEventListener("click", async () => {
@@ -686,6 +658,7 @@ function bindUi() {
     refreshSkin();
   });
   $("open-keys").addEventListener("click", openKeyEditor);
+  $("key-method").addEventListener("change", (event) => api.set_key_method(event.target.value));
   $("update-button").addEventListener("click", onUpdateButton);
   $("close-keys").addEventListener("click", closeKeyEditor);
   $("keys-modal").addEventListener("click", (event) => {
@@ -721,8 +694,7 @@ async function init() {
   api = await connectBackend(onEvent);
   visualizer = new Visualizer($("visualizer"), await api.get_piano_layout());
   state = await api.get_state();
-  const shown = await api.get_notes();  // a reloaded page gets the playing song's notes back
-  visualizer.load(shown.notes, shown);
+  await loadNotes();  // a reloaded page gets the playing song's notes back
   selected = state.current;
   buildTelemetry();
   bindUi();
