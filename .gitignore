@@ -234,3 +234,10 @@ __marimo__/
 # Streamlit
 .streamlit/secrets.toml
 .aider*
+
+# Rust/Tauri build output
+src-tauri/target/
+src-tauri/gen/
+dev-data/
+# The release app's manifest (requireAdministrator) is source, unlike PyInstaller's generated ones.
+!src-tauri/app.manifest

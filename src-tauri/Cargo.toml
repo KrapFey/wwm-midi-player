@@ -1,0 +1,46 @@
+[package]
+name = "wwm-player"
+version = "3.0.1"
+edition = "2021"
+description = "WWM MIDI Player - Rust backend (Tauri 2) for the shared web UI in ../src/web/static"
+default-run = "wwm-player"
+
+[lib]
+name = "wwm_player"
+path = "src/lib.rs"
+
+[[bin]]
+name = "wwm-player"
+path = "src/main.rs"
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = [] }
+tauri-plugin-dialog = "2"
+tauri-plugin-global-shortcut = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+rustysynth = "1"
+cpal = "0.15"
+sha2 = "0.10"
+ureq = { version = "2", features = ["json"] }
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_UI_WindowsAndMessaging",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_Globalization",
+] }
+
+[dev-dependencies]
+tempfile = "3"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+
+[patch.crates-io]
+# rustysynth with one leniency fix: zone-less instruments/presets (TOH.sf2 has
+# one) are silent instead of failing the whole SoundFont.
+rustysynth = { path = "vendor/rustysynth" }

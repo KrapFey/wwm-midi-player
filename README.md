@@ -1,8 +1,8 @@
 # WWM MIDI Player
 
 A Windows desktop MIDI player with a web-based interface (HTML/CSS/JS in a
-native WebView2 window via [pywebview](https://pywebview.flowrl.com/), on a
-Python backend). It plays MIDI files through a bundled SoundFont like a
+native WebView2 window via [Tauri](https://tauri.app/), on a Rust backend).
+It plays MIDI files through a bundled SoundFont like a
 normal player, but its real purpose is **WWM mode**: it simulates keypresses
 into the game window for *Where Winds Meet*, mapped to the in-game Konghou
 instrument's key bindings, so your character performs the song live as it
@@ -142,36 +142,37 @@ per-song transposes are restored the next time you launch the app.
 
 ## Requirements
 
-- Windows 10 or 11 (the app uses `pywin32` for game-window messaging and the
-  Microsoft Edge WebView2 runtime for its interface — included with Windows
-  11 and current Windows 10)
-- Python 3.11–3.13, if running from source
+- Windows 10 or 11 with the Microsoft Edge WebView2 runtime (included with
+  Windows 11 and current Windows 10)
+- To build from source: [Rust](https://rustup.rs) (MSVC toolchain) and
+  [Git LFS](https://git-lfs.com) for the bundled SoundFont
 
 ## Installation
 
 **Prebuilt installer:** grab the latest installer from the
 [Releases](https://github.com/KrapFey/wwm-midi-player/releases) page
-and run it.
+and run it. It installs over earlier versions and keeps your playlists,
+settings and key bindings. The app asks for administrator rights when it
+starts: Where Winds Meet usually runs elevated, and Windows only lets an
+elevated program send it keys.
 
-**From source:** this project uses [uv](https://docs.astral.sh/uv/) for
-environment/dependency management.
+**From source:**
 
 ```powershell
-# Install uv (skip if you already have it)
-powershell -ExecutionPolicy ByPass -c "irm https://astral.sh/uv/install.ps1 | iex"
-
 git clone https://github.com/KrapFey/wwm-midi-player.git
 cd wwm-midi-player
-uv venv --seed
-.venv\Scripts\activate
-uv pip install -e .
-python src/web_app.py
+git lfs pull                 # the 420MB SoundFont, TOH.sf2
+cd src-tauri
+cargo run --release          # or plain `cargo run` for a quick debug build
 ```
+
+`.\build-installer.ps1` builds the installer (needs
+[Inno Setup](https://jrsoftware.org/isdl.php)).
 
 ## Usage
 
-1. Drop MIDI files or folders onto the window (or press **+**, or open a
-   saved `.m3u` playlist).
+1. Drop MIDI files or folders onto the window (or press **+**, or import an
+   `.m3u` playlist).
 2. Double-click a song to play it.
 3. Toggle **WWM / Audio** in the now-playing bar to choose whether playback
    simulates in-game keypresses (WWM mode requires *Where Winds Meet* to

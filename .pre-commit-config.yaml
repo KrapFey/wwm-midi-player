@@ -7,19 +7,23 @@ repos:
           - id: check-illegal-windows-names
           - id: check-json
           - id: check-shebang-scripts-are-executable
+            # Rust inner attributes (#![...]) look like shebangs; vendor/ is third-party code.
+            exclude: ^src-tauri/vendor/
           - id: check-toml
           - id: check-xml
           - id: check-yaml
           - id: detect-private-key
-          - id: name-tests-test
-            args: [--pytest-test-first]
           - id: end-of-file-fixer
+            exclude: ^src-tauri/vendor/
           - id: check-merge-conflict
           - id: trailing-whitespace
-            types_or: [python, bash]
-    - repo: https://github.com/astral-sh/ruff-pre-commit
-      rev: v0.15.2
+            types_or: [rust, javascript, css, html]
+            exclude: ^src-tauri/vendor/
+    - repo: local
       hooks:
-          - id: ruff-check
-            args: [--fix, --respect-gitignore]
-            types_or: [python]
+          - id: cargo-clippy
+            name: cargo clippy (src-tauri)
+            entry: cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings
+            language: system
+            types: [rust]
+            pass_filenames: false

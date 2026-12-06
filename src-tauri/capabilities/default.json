@@ -1,0 +1,7 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "default",
+  "description": "The player and mini player windows: call the backend and receive its events.",
+  "windows": ["main", "mini"],
+  "permissions": ["core:default"]
+}

@@ -2,6 +2,23 @@
 
 All notable changes to this project are documented here.
 
+## [Unreleased]
+
+### Changed
+
+- **Rebuilt in Rust** (Tauri) with the same interface, features and files. Notes now play on
+  time even while the app is busy: the old version could fire notes 17-30 ms late while it read
+  song files, which the game heard as uneven rhythm. Song files load roughly 50 times faster, the
+  app starts faster, and the program itself is about 10 MB.
+- Installing over an earlier version keeps your playlists, settings and key bindings, and
+  removes the old version's ~600 MB of Python files.
+- Reordering songs by dragging works the same, now built on pointer events.
+
+### Fixed
+
+- Every note now shows in the falling-note visualizer: a pitch struck again while still held used
+  to disappear from it (76,000+ notes across a 470-song test library), though it still played.
+
 ## [3.0.1] - 2026-12-06
 
 ### Changed

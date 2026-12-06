@@ -17,7 +17,7 @@ const TELEMETRY_INTERVAL_MS = 100;
 const TOAST_MS = 5000;
 const SEEK_STEP_SECONDS = 5;
 const VOLUME_STEP = 8;
-const SONG_DRAG_TYPE = "application/x-wwm-song";
+const DRAG_THRESHOLD_PX = 5;  // pointer travel before a press on a song becomes a drag
 const NATURAL_DEGREES = ["1", "2", "3", "4", "5", "6", "7"];
 const OCTAVES = [["high", "High"], ["med", "Medium"], ["low", "Low"]];
 // Keys that are shortcuts only together with Ctrl; every other shortcut is Ctrl-free.
@@ -37,6 +37,7 @@ let lastTelemetry = -Infinity;  // so the first frame fills the HUD readouts
 let toastTimer = 0;
 let songsRenderQueued = false;
 let renderedSongsKey = null;  // the search + song paths the list's rows were built for
+let suppressClick = false;  // set for the click that ends a song drag
 let keyBindings = null;
 let capturing = null;  // {octave, degree} while the key editor waits for a key
 const clock = new Clock();
@@ -143,7 +144,6 @@ function renderSongs() {
       if (needle && !`${file.artist} ${file.title}`.toLowerCase().includes(needle)) return [];
       const item = document.createElement("li");
       item.className = "song";
-      item.draggable = true;
       item.dataset.index = index;
       item.innerHTML = `<span class="glyph">&#9654;</span><span class="title"></span>
         <span class="details"></span><span class="artist"></span>`;
@@ -414,7 +414,7 @@ function bindSongList() {
   const songAt = (event) => event.target.closest(".song");
   list.addEventListener("click", (event) => {
     const song = songAt(event);
-    if (song) selectSong(Number(song.dataset.index));
+    if (song && !suppressClick) selectSong(Number(song.dataset.index));
   });
   list.addEventListener("dblclick", (event) => {
     const song = songAt(event);
@@ -424,45 +424,52 @@ function bindSongList() {
     const song = songAt(event);
     if (song) openContextMenu(event, Number(song.dataset.index));
   });
-  // Drag to reorder. Internal drags carry SONG_DRAG_TYPE; file drops from
-  // Explorer are handled by bindFileDrop and Python instead.
+  // Drag to reorder - with pointer events, not HTML5 drag-and-drop: the
+  // Rust/Tauri build handles drag-and-drop natively to get real file paths
+  // from Explorer, and on Windows that disables HTML5 dragging in the page.
   const clearMarkers = () => {
     for (const song of list.querySelectorAll(".drop-before, .drop-after")) {
       song.classList.remove("drop-before", "drop-after");
     }
   };
-  list.addEventListener("dragstart", (event) => {
+  let drag = null;  // {source, startY, item, active} while the button is down on a song
+  list.addEventListener("pointerdown", (event) => {
     const song = songAt(event);
+    if (song && event.button === 0) {
+      drag = { source: Number(song.dataset.index), startY: event.clientY, item: song, active: false };
+    }
+  });
+  window.addEventListener("pointermove", (event) => {
+    if (!drag) return;
+    if (!drag.active) {
+      if (Math.abs(event.clientY - drag.startY) < DRAG_THRESHOLD_PX) return;  // still a click
+      drag.active = true;
+      drag.item.classList.add("dragging");
+    }
+    clearMarkers();
+    const song = document.elementFromPoint(event.clientX, event.clientY)?.closest("#song-list .song");
     if (!song) return;
-    event.dataTransfer.setData(SONG_DRAG_TYPE, song.dataset.index);
-    event.dataTransfer.effectAllowed = "move";
-    song.classList.add("dragging");
-  });
-  list.addEventListener("dragend", () => {
-    clearMarkers();
-    list.querySelector(".dragging")?.classList.remove("dragging");
-  });
-  list.addEventListener("dragover", (event) => {
-    const song = songAt(event);
-    if (!song || !event.dataTransfer.types.includes(SONG_DRAG_TYPE)) return;
-    event.preventDefault();
     const rect = song.getBoundingClientRect();
-    clearMarkers();
     song.classList.add(event.clientY > rect.top + rect.height / 2 ? "drop-after" : "drop-before");
   });
-  list.addEventListener("drop", async (event) => {
-    const song = songAt(event);
-    if (!song || !event.dataTransfer.types.includes(SONG_DRAG_TYPE)) return;
-    event.preventDefault();
-    event.stopPropagation();
-    const source = Number(event.dataTransfer.getData(SONG_DRAG_TYPE));
-    const after = song.classList.contains("drop-after");
+  const endDrag = async () => {
+    if (!drag) return;
+    const { source, active, item } = drag;
+    drag = null;
+    item.classList.remove("dragging");
+    const song = list.querySelector(".drop-before, .drop-after");
+    const after = song?.classList.contains("drop-after");
     clearMarkers();
+    if (!active || !song) return;
+    suppressClick = true;  // the click that ends a drag isn't a selection
+    setTimeout(() => (suppressClick = false));
     // The index the moved song ends up at, once it's taken out of the list.
     let target = Number(song.dataset.index) + (after ? 1 : 0);
     if (source < target) target -= 1;
-    applyState(await api.move_file(source, target));
-  });
+    if (target !== source) applyState(await api.move_file(source, target));
+  };
+  window.addEventListener("pointerup", endDrag);
+  window.addEventListener("pointercancel", () => { drag?.item.classList.remove("dragging"); drag = null; clearMarkers(); });
 }
 
 /** Show the "drop to add" overlay while files from Explorer are dragged over the window. */

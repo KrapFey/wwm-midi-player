@@ -4,50 +4,49 @@ Thanks for considering a contribution to the WWM MIDI Player.
 
 ## Development setup
 
-```bash
+Install [Rust](https://rustup.rs) (MSVC toolchain), [Git LFS](https://git-lfs.com)
+and [Node.js](https://nodejs.org) (only for the UI preview), then:
+
+```powershell
 git clone https://github.com/KrapFey/wwm-midi-player.git
 cd wwm-midi-player
-python -m venv .venv
-.venv\Scripts\activate
-pip install -e ".[dev]"
-pre-commit install
+git lfs pull          # TOH.sf2, the bundled SoundFont
+pre-commit install    # optional: the repository's commit checks
 ```
 
 Run the app from source:
 
-```bash
-python src/web_app.py      # the app (pywebview window)
-python src/web_preview.py  # the UI in a normal browser with a mock backend, for UI work
+```powershell
+cd src-tauri
+cargo run                       # the app; its data goes to dev-data/ in the repo
+node ..\scripts\preview.mjs     # the UI in a normal browser with a mock backend, for UI work
 ```
+
+The page files in `src/web/static` are embedded into the exe when it's built:
+rebuild after editing them (the preview serves them live).
 
 ## Testing and linting
 
-```bash
-python -m pytest      # run the test suite
-ruff check            # lint
-ruff format           # format
-pre-commit run --all-files
+```powershell
+cd src-tauri
+cargo test                              # unit tests + Api scenarios (tests/api.rs)
+cargo clippy --all-targets -- -D warnings
+cargo fmt
 ```
 
-`pytest` covers the Python side: the pure-logic modules under `src/utils/`
-(MIDI timing math, playlist/track-event helpers, song analysis, etc.), the
-playback engine (driven by a fake synth), and the JS-facing backend API in
-`src/web/api.py` (no browser needed). The HTML/CSS/JS in `src/web/static/`
-has no automated tests; verify UI changes by running the app or the preview
-(`src/web_preview.py`, whose URL parameters can set up specific views - see
-`src/web/static/js/mock.js`).
-
-`ruff` is configured strictly in `pyproject.toml` (docstrings required on
-every public function/class via pydocstyle's Google convention, plus
-`flake8-use-pathlib`, `flake8-unused-arguments`, `flake8-commas`, and more).
-Run `ruff check` before opening a PR — CI and `pre-commit` both enforce it.
+`cargo test` covers the backend: the MIDI reader and timing, song analysis, the
+playback engine (driven by a recording synth), keybindings, settings, playlists,
+the updater, and the page-facing `Api` end to end (tests/api.rs, with a fake
+shell). The HTML/CSS/JS in `src/web/static/` has no automated tests; check UI
+changes in the app or the preview (`scripts/preview.mjs`; URL parameters set up
+views - see `src/web/static/js/mock.js`).
 
 ## Making changes
 
 1. Fork the repo and create a branch off `main`.
 2. Keep pull requests focused on one feature or fix at a time.
-3. Add or update tests for any change to `src/utils/` or `src/web/api.py`.
-4. Run `python -m pytest` and `ruff check` locally before pushing.
+3. Add or update tests for backend changes in `src-tauri/`.
+4. Run `cargo test` and `cargo clippy` locally before pushing.
 5. Write commit messages in the form `type: Short description` (e.g.
    `feat: Add seek support to the progress bar`, `fix: Correct octave
    folding for WWM notes`) — common types are `feat`, `fix`, `refactor`,

@@ -1,0 +1,319 @@
+{
+ "skins": {
+  "default": {
+   "display_name": "Default",
+   "palettes": {
+    "dark": {
+     "ACCENT_1": "#2E7D32",
+     "ACCENT_2": "#8D6E63",
+     "HIGHLIGHT": "#C0A060",
+     "VOLUME": "#2E7D32",
+     "MODE": "#2E7D32",
+     "SOLO": "#E5A93E",
+     "BACKGROUND": "#111111",
+     "BACKGROUND_1": "#101010",
+     "BACKGROUND_2": "#2A2A2A",
+     "BORDER": "#111111",
+     "RED": "#FF0000",
+     "GREEN": "#00FF00",
+     "BLUE": "#0000FF",
+     "BLACK": "#000000",
+     "WHITE": "#FFFFFF",
+     "TEXT_MUTED": "#999999"
+    },
+    "light": {
+     "ACCENT_1": "#2E7D32",
+     "ACCENT_2": "#8D6E63",
+     "HIGHLIGHT": "#C0A060",
+     "VOLUME": "#2E7D32",
+     "MODE": "#2E7D32",
+     "SOLO": "#E5A93E",
+     "BACKGROUND": "#F0F0F0",
+     "BACKGROUND_1": "#FFFFFF",
+     "BACKGROUND_2": "#D0D0D0",
+     "BORDER": "#F0F0F0",
+     "RED": "#FF0000",
+     "GREEN": "#00FF00",
+     "BLUE": "#0000FF",
+     "BLACK": "#000000",
+     "WHITE": "#1A1A1A",
+     "TEXT_MUTED": "#666666"
+    }
+   },
+   "note_colors": [
+    "#4FC3F7",
+    "#81C784",
+    "#FFB74D",
+    "#E57373",
+    "#BA68C8",
+    "#4DB6AC",
+    "#FFD54F",
+    "#7986CB",
+    "#F06292",
+    "#B0BEC5",
+    "#AED581",
+    "#FF8A65",
+    "#9575CD",
+    "#4DD0E1",
+    "#DCE775",
+    "#F48FB1"
+   ],
+   "piano": {
+    "white_top": "#FFFFFF",
+    "white_bottom": "#D8D8D8",
+    "black_top": "#3A3A3A",
+    "black_bottom": "#000000",
+    "border": null
+   },
+   "radius_sm": 6,
+   "radius_md": 10,
+   "font_families": [],
+   "heading_families": [],
+   "mono_families": [],
+   "neon_glow": false,
+   "glass": false,
+   "hud": false,
+   "note_style": "gradient",
+   "scanlines": false,
+   "variant_styles": {}
+  },
+  "cyberpunk": {
+   "display_name": "Cyberpunk",
+   "palettes": {
+    "dark": {
+     "ACCENT_1": "#FCEE0A",
+     "ACCENT_2": "#00F0FF",
+     "HIGHLIGHT": "#00F0FF",
+     "VOLUME": "#00F0FF",
+     "MODE": "#FF2BD6",
+     "SOLO": "#FF9E00",
+     "BACKGROUND": "#050507",
+     "BACKGROUND_1": "#0B0C10",
+     "BACKGROUND_2": "#1C1D24",
+     "BORDER": "#3B1018",
+     "RED": "#FF003C",
+     "GREEN": "#1AFF8C",
+     "BLUE": "#00F0FF",
+     "BLACK": "#000000",
+     "WHITE": "#ECE9D8",
+     "TEXT_MUTED": "#8A94A0"
+    },
+    "light": {
+     "ACCENT_1": "#D6002A",
+     "ACCENT_2": "#00707E",
+     "HIGHLIGHT": "#00707E",
+     "VOLUME": "#00707E",
+     "MODE": "#B0007A",
+     "SOLO": "#C25E00",
+     "BACKGROUND": "#E6E4DC",
+     "BACKGROUND_1": "#F7F6F1",
+     "BACKGROUND_2": "#D9D6CB",
+     "BORDER": "#EDC3CB",
+     "RED": "#D6002A",
+     "GREEN": "#00845A",
+     "BLUE": "#005FB8",
+     "BLACK": "#000000",
+     "WHITE": "#0B0C10",
+     "TEXT_MUTED": "#565D68"
+    }
+   },
+   "note_colors": [
+    "#FCEE0A",
+    "#00F0FF",
+    "#FF003C",
+    "#1AFF8C",
+    "#FF2BD6",
+    "#FF9E00",
+    "#7A5CFF",
+    "#ECE9D8",
+    "#00B3FF",
+    "#807E6C",
+    "#C6FF00",
+    "#FF5C8A",
+    "#00FFC8",
+    "#FFD000",
+    "#B388FF",
+    "#FF6B00"
+   ],
+   "piano": {
+    "white_top": "#111216",
+    "white_bottom": "#08080B",
+    "black_top": "#000000",
+    "black_bottom": "#000000",
+    "border": "#2B2A12"
+   },
+   "radius_sm": 0,
+   "radius_md": 0,
+   "font_families": [
+    "Bahnschrift",
+    "Segoe UI"
+   ],
+   "heading_families": [
+    "Bahnschrift",
+    "Segoe UI"
+   ],
+   "mono_families": [
+    "Cascadia Mono",
+    "Consolas"
+   ],
+   "neon_glow": true,
+   "glass": false,
+   "hud": true,
+   "note_style": "neon",
+   "scanlines": true,
+   "variant_styles": {
+    "light": {
+     "note_colors": [
+      "#D6002A",
+      "#00707E",
+      "#B39500",
+      "#00845A",
+      "#B0007A",
+      "#C25E00",
+      "#5A3FD1",
+      "#3A3F47",
+      "#005FB8",
+      "#8A8F99",
+      "#5E8F00",
+      "#C2185B",
+      "#00897B",
+      "#9E7C00",
+      "#7E57C2",
+      "#BF360C"
+     ],
+     "piano": {
+      "white_top": "#FFFFFF",
+      "white_bottom": "#E9E7E0",
+      "black_top": "#1A1B20",
+      "black_bottom": "#050507",
+      "border": "#B7B2A4"
+     },
+     "neon_glow": false,
+     "scanlines": false
+    }
+   }
+  },
+  "neon_glass": {
+   "display_name": "Neon Glass",
+   "palettes": {
+    "dark": {
+     "ACCENT_1": "#3B8BFF",
+     "ACCENT_2": "#8B5CF6",
+     "HIGHLIGHT": "#22D3EE",
+     "VOLUME": "#39E58C",
+     "MODE": "#A855F7",
+     "SOLO": "#FACC15",
+     "BACKGROUND": "#0A0C10",
+     "BACKGROUND_1": "#12161C",
+     "BACKGROUND_2": "#1F2630",
+     "BORDER": "#262E3A",
+     "RED": "#FF4D6D",
+     "GREEN": "#39E58C",
+     "BLUE": "#3B8BFF",
+     "BLACK": "#000000",
+     "WHITE": "#E6EDF3",
+     "TEXT_MUTED": "#7D8998"
+    },
+    "light": {
+     "ACCENT_1": "#2563EB",
+     "ACCENT_2": "#7C3AED",
+     "HIGHLIGHT": "#0891B2",
+     "VOLUME": "#059669",
+     "MODE": "#9333EA",
+     "SOLO": "#D97706",
+     "BACKGROUND": "#E4E9F0",
+     "BACKGROUND_1": "#FFFFFF",
+     "BACKGROUND_2": "#D3DAE4",
+     "BORDER": "#C8D1DD",
+     "RED": "#E11D48",
+     "GREEN": "#059669",
+     "BLUE": "#2563EB",
+     "BLACK": "#000000",
+     "WHITE": "#0F172A",
+     "TEXT_MUTED": "#526072"
+    }
+   },
+   "note_colors": [
+    "#39E58C",
+    "#FACC15",
+    "#3B8BFF",
+    "#A855F7",
+    "#FF4D6D",
+    "#22D3EE",
+    "#FB923C",
+    "#F472B6",
+    "#84CC16",
+    "#94A3B8",
+    "#2DD4BF",
+    "#818CF8",
+    "#FDE047",
+    "#C084FC",
+    "#60A5FA",
+    "#FB7185"
+   ],
+   "piano": {
+    "white_top": "#1C222B",
+    "white_bottom": "#12161C",
+    "black_top": "#07090C",
+    "black_bottom": "#000000",
+    "border": "#2A3340"
+   },
+   "radius_sm": 10,
+   "radius_md": 16,
+   "font_families": [
+    "Segoe UI Variable Text",
+    "Segoe UI"
+   ],
+   "heading_families": [
+    "Bahnschrift",
+    "Segoe UI Variable Display",
+    "Segoe UI"
+   ],
+   "mono_families": [
+    "Cascadia Mono",
+    "Consolas"
+   ],
+   "neon_glow": true,
+   "glass": true,
+   "hud": true,
+   "note_style": "gradient",
+   "scanlines": false,
+   "variant_styles": {
+    "light": {
+     "note_colors": [
+      "#059669",
+      "#D97706",
+      "#2563EB",
+      "#9333EA",
+      "#E11D48",
+      "#0891B2",
+      "#EA580C",
+      "#DB2777",
+      "#65A30D",
+      "#64748B",
+      "#0D9488",
+      "#4F46E5",
+      "#CA8A04",
+      "#A855F7",
+      "#0284C7",
+      "#BE185D"
+     ],
+     "piano": {
+      "white_top": "#FFFFFF",
+      "white_bottom": "#E2E8F0",
+      "black_top": "#1E293B",
+      "black_bottom": "#0F172A",
+      "border": "#CBD5E1"
+     },
+     "neon_glow": null,
+     "scanlines": null
+    }
+   }
+  }
+ },
+ "default": "default",
+ "variants": [
+  "dark",
+  "light"
+ ]
+}
