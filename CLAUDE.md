@@ -31,7 +31,8 @@ All Rust commands run in `src-tauri/`:
 
 ```powershell
 cargo run                                 # the app (debug; data in ../dev-data, WWM_HOME overrides)
-cargo test                                # unit tests + Api scenarios (tests/api.rs) + skins
+cargo test                                # unit tests + Api scenarios (tests/api.rs) + skins (debug only:
+                                          # release test binaries inherit the admin manifest and won't start)
 cargo clippy --all-targets -- -D warnings # lint (pre-commit runs this)
 cargo fmt
 node ..\scripts\preview.mjs               # the UI in a normal browser with the mock backend

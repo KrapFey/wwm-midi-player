@@ -1,6 +1,6 @@
 [package]
 name = "wwm-player"
-version = "3.0.1"
+version = "4.0.0"
 edition = "2021"
 description = "WWM MIDI Player - Rust backend (Tauri 2) for the shared web UI in ../src/web/static"
 default-run = "wwm-player"
